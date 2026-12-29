@@ -33,8 +33,8 @@ Run it from the project directory you want the agent to work in
   must be absent.
 - **Audit:** every proxied request appends
   `{"ts","decision","method","host","port","path"}` to
-  `~/agent-stack/logs/egress.jsonl` — the same trail the devcontainer
-  egress-proxy writes, so all sandbox egress is greppable in one place:
+  `~/agent-stack/logs/egress.jsonl`, a host-owned trail outside the sandbox,
+  so egress from every session is greppable in one place:
   `grep '"decision":"DENY"' ~/agent-stack/logs/egress.jsonl | tail`.
 
 ## Environment
@@ -62,7 +62,7 @@ ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888' host
 git -c core.sshCommand="ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888'" fetch
 ```
 
-The target must be allowlisted (`AGENT_EXTRA_HOSTS="192.168.1.226"`).
+The target must be allowlisted (`AGENT_EXTRA_HOSTS="<your-lan-host>"`).
 Authentication, preferred first:
 
 1. **Agent forwarding (recommended):** `eval "$(ssh-agent -s)"` +
@@ -75,14 +75,6 @@ Authentication, preferred first:
    cover the target (a read-only mount cannot learn new hosts).
 
 ## Proxy notes
-
-The embedded proxy (generated into a temp dir each run) is byte-identical
-to the devcontainer template; only the bind env differs. Keep them in sync:
-
-```bash
-awk "/<<'PY'/{flag=1;next}/^PY$/{flag=0}flag" ~/.local/bin/agent-sbx \
-  | cmp - ~/3dmodels/.devcontainer/egress-proxy/proxy.py && echo IN-SYNC
-```
 
 Non-CONNECT requests are forwarded (never upgraded); header injection from
 the secrets file applies to that path only — CONNECT tunnels are opaque.
