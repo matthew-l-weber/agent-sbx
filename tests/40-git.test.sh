@@ -208,7 +208,20 @@ test_poisoned_git_env_does_not_redirect_discovery() {
     # [ours] Resolver calls sanitize the environment: attacker-set pointers
     # must not choose which git dir gets mounted.
     make_repo
-    GIT_DIR=/nonexistent/evil.git GIT_CONFIG_GLOBAL=/nonexistent/evil.conf dry_run bash
+    GIT_DIR=/nonexistent/evil.git \
+    GIT_CONFIG_GLOBAL=/nonexistent/evil.conf \
+    GIT_CONFIG_SYSTEM=/nonexistent/evil.conf \
+    GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/evil'" \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=core.hooksPath \
+    GIT_CONFIG_VALUE_0=/tmp/evil \
+    GIT_SSH_COMMAND='echo pwned' \
+    GIT_ASKPASS=/tmp/evil \
+    GIT_PROXY_COMMAND=/tmp/evil \
+    GIT_EXTERNAL_DIFF=/tmp/evil \
+    dry_run bash
     assert_contains "$output" "--ro-bind $PWD/.git $PWD/.git" \
         "poisoned vars must not redirect discovery"
+    assert_not_contains "$output" "/nonexistent/evil" \
+        "poisoned paths must not appear in mounts"
 }

@@ -60,4 +60,17 @@ test_default_ports_are_web_only() {
     assert_contains "$output" "ALLOW_PORTS=80,443"
     AGENT_ALLOW_PORTS="22,443" dry_run bash
     assert_contains "$output" "ALLOW_PORTS=22,443"
+    AGENT_ALLOW_PORTS="080" dry_run bash
+    assert_contains "$output" "ALLOW_PORTS=080" "leading zeros are decimal, like the proxy"
+    AGENT_ALLOW_PORTS="80, 443" dry_run bash
+    assert_contains "$output" "ALLOW_PORTS=80, 443" "surrounding spaces are tolerated, like the proxy"
+}
+
+test_invalid_allow_ports_fails_fast() {
+    local bad
+    for bad in abc 0 99999 80,* ' '; do
+        AGENT_ALLOW_PORTS="$bad" dry_run bash
+        assert_status 1 "$status" "ALLOW_PORTS=$bad must be refused"
+        assert_contains "$output" "invalid AGENT_ALLOW_PORTS value" "must name the bad value"
+    done
 }

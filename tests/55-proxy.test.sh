@@ -263,3 +263,81 @@ test_malformed_ports_refuses_to_start() {
         [[ ! -s "$dir/port" ]] || fail "no port file must appear for ALLOW_PORTS=$bad"
     done
 }
+
+start_proxy_small_limit() {
+    # start_proxy_small_limit ALLOW_HOSTS SECRETS_FILE LOG_FILE PORTS LIMIT
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    trap cleanup_bg EXIT
+    local allow="$1" secrets="$2" log="$3" ports="$4" limit="$5" dir i
+    dir="$(mktemp -d "$PWD/proxy.XXXXXX")"
+    PROXY_DIR="$dir"
+    extract_proxy | sed "s/MAX_BODY_SIZE = 10 \* 1024 \* 1024/MAX_BODY_SIZE = $limit/" >"$PROXY_DIR/proxy.py"
+    ALLOW_HOSTS="$allow" ALLOW_PORTS="$ports" SECRETS_FILE="$secrets" LOG_FILE="$log" \
+        PROXY_HOST=127.0.0.1 PROXY_PORT=0 \
+        python3 "$PROXY_DIR/proxy.py" "$PROXY_DIR/port" \
+        >"$PROXY_DIR/proxy.out" 2>&1 &
+    BG_PIDS+=($!)
+    for i in $(seq 1 100); do
+        [[ -s "$PROXY_DIR/port" ]] && break
+        sleep 0.05
+    done
+    [[ -s "$PROXY_DIR/port" ]] || { fail "proxy did not start: $(cat "$PROXY_DIR/proxy.out" 2>/dev/null)"; return 1; }
+    PROXY_PORT="$(cat "$PROXY_DIR/port")"
+}
+
+start_big_echo() {
+    # Echo server that returns a body of SIZE bytes.
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    trap cleanup_bg EXIT
+    local size="$1" dir i
+    dir="$(mktemp -d "$PWD/echo.XXXXXX")"
+    ECHO_DIR="$dir"
+    cat >"$ECHO_DIR/echo.py" <<PY
+import http.server, socketserver, sys
+SIZE = $size
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"x" * SIZE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    python3 "$ECHO_DIR/echo.py" "$ECHO_DIR/port" >"$ECHO_DIR/echo.out" 2>&1 &
+    BG_PIDS+=($!)
+    for i in $(seq 1 100); do
+        [[ -s "$ECHO_DIR/port" ]] && break
+        sleep 0.05
+    done
+    [[ -s "$ECHO_DIR/port" ]] || { fail "echo server did not start: $(cat "$ECHO_DIR/echo.out" 2>/dev/null)"; return 1; }
+    ECHO_PORT="$(cat "$ECHO_DIR/port")"
+}
+
+test_request_body_too_large_returns_413() {
+    start_echo
+    : >audit.log
+    start_proxy_small_limit "127.0.0.1" "" "$PWD/audit.log" "*" 32
+    local out
+    out="$(proxy_request $'POST http://127.0.0.1:'"$ECHO_PORT"$'/ HTTP/1.1\r\nHost: 127.0.0.1:'"$ECHO_PORT"$'\r\nContent-Length: 64\r\nConnection: close\r\n\r\nABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKL')"
+    assert_contains "$out" "413" "oversized body must be rejected"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" 'request body exceeds limit'
+}
+
+test_response_too_large_returns_502() {
+    start_big_echo 128
+    : >audit.log
+    start_proxy_small_limit "127.0.0.1" "" "$PWD/audit.log" "*" 32
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n' "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "502" "oversized response must be rejected"
+    assert_contains "$(cat audit.log)" 'response exceeds limit'
+}

@@ -469,3 +469,15 @@ test_state_config_pin_holds_live() {
     HOME="$fake_home" run_ai sh -c 'echo X >>"$HOME/.config/opencode/opencode.json" 2>/dev/null && echo WRITABLE || echo readonly'
     assert_contains "$output" "readonly" "pinned config must stay read-only live"
 }
+
+test_no_state_report_when_state_not_bound() {
+    # [ours] No bind, no snapshot/report noise.
+    mkdir -p proj fakehome/.config/opencode
+    echo v1 >fakehome/.config/opencode/history.jsonl
+    local fake_home="$PWD/fakehome"
+    cd proj
+    HOME="$fake_home" run_ai --no-agent-state sh -c 'echo v2 >>"$HOME/.config/opencode/history.jsonl"; echo wrote'
+    assert_contains "$output" "wrote"
+    assert_not_contains "$output" "state modified:" "no report when state not bound"
+    assert_not_contains "$output" "state added:" "no report when state not bound"
+}

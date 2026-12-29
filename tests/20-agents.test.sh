@@ -75,8 +75,9 @@ test_no_agent_state_omits_all_state_binds() {
 test_ssh_agent_forwarding_requires_a_live_socket() {
     command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
     local fake_home="$PWD/fake-home" sock="$PWD/agent.sock"
-    mkdir -p "$fake_home/.ssh"
+    mkdir -p "$fake_home/.ssh" proj
     : >"$fake_home/.ssh/known_hosts"
+    cd proj
     HOME="$fake_home" dry_run bash
     assert_not_contains "$output" "$fake_home/.ssh" \
         "known_hosts must not cross without a live agent socket"
@@ -102,10 +103,12 @@ test_every_agent_sets_a_command_to_run() {
 
 test_state_config_pins_are_read_only() {
     # [ours] User-authored agent configs inside state binds must not be
-    # rewritable by the agent persistently.
+    # rewritable by the agent persistently. Fake home beside the project
+    # (HOME inside project is refused).
     local fake_home="$PWD/fakehome"
-    mkdir -p "$fake_home/.config/opencode"
+    mkdir -p "$fake_home/.config/opencode" proj
     touch "$fake_home/.config/opencode/opencode.json"
+    cd proj
     HOME="$fake_home" dry_run bash
     assert_contains "$output" "--bind $fake_home/.config/opencode $fake_home/.config/opencode" \
         "state dir must still bind read-write"

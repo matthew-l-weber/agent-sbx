@@ -35,6 +35,17 @@ test_refuses_home_and_root_as_workspace() {
     assert_contains "$output" "Refusing"
 }
 
+test_refuses_home_nested_inside_workspace() {
+    # [ours] project bind is mounted after HOME tmpfs/state/protect mounts;
+    # a HOME inside the project would be overmounted and lose protections.
+    local proj="$PWD/proj" home="$PWD/proj/home"
+    mkdir -p "$home"
+    cd "$proj"
+    HOME="$home" dry_run bash
+    assert_status 1 "$status" "HOME inside project must be refused"
+    assert_contains "$output" "Refusing"
+}
+
 test_documented_flags_are_accepted() {
     run_ai --dry-run bash
     assert_status 0 "$status" "--dry-run is documented but not accepted"

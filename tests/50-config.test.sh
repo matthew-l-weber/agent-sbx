@@ -48,7 +48,7 @@ test_invalid_extra_env_name_warns() {
 
 test_dropped_env_names_are_logged() {
     FROB_UNLISTED_XYZ=1 dry_run bash
-    assert_contains "$output" "env dropped: " "drops must be visible"
+    assert_contains "$output" "env dropped" "drops must be visible"
     assert_contains "$output" "FROB_UNLISTED_XYZ" "dropped name must be named"
     assert_contains "$output" "AGENT_EXTRA_ENV" "log must name the fix"
 }
