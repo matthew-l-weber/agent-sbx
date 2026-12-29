@@ -7,8 +7,9 @@ proxy whose decisions land in a shared JSONL audit log.
 
 ## Install
 
-Requires `bwrap`, `socat`, `python3`, `curl` on the host, plus at least one
-agent: `muse`/`agy` in `~/.local/bin`, or `opencode` in `~/.opencode/bin`.
+Requires `bwrap`, `socat`, `python3`, `curl`, and `git` (for repository
+protection) on the host, plus at least one agent: `muse`/`agy` in
+`~/.local/bin`, or `opencode` in `~/.opencode/bin`.
 
 ```bash
 cp agent-sbx ~/.local/bin/agent-sbx
@@ -16,21 +17,35 @@ chmod +x ~/.local/bin/agent-sbx
 agent-sbx opencode   # or: agent-sbx muse | agent-sbx agy
 ```
 
+Wrapper flags must precede the command; unknown flags and everything after
+`--` pass through to the agent verbatim. Flags: `--dry-run` prints the `bwrap`
+command instead of running it; `--no-agent-state` mounts no agent credentials
+(logged-out run); `--git-rw` allows `.git` writes (commits, staging) that are
+read-only by default; `-h`/`--help` prints the full help. OpenCode 2 gets
+`--standalone` automatically so its tools cannot escape to a shared host
+server.
+
 Run it from the project directory you want the agent to work in
 (`agent-sbx` refuses `$HOME` and `/`).
 
 ## How it works
 
-- **Net:** `bwrap --unshare-net` removes all interfaces except loopback. A
+- **Net:** `--unshare-all` leaves loopback as the only interface. A
   host-side Python proxy (allowlist + audit) is exposed inside at
   `127.0.0.1:8888` via a socket relay; `HTTP(S)_PROXY` point there.
 - **Files:** `/usr` and `/etc` read-only, fresh tmpfs `$HOME`/`/tmp`/`/run`,
   the project dir read-write, agent state dirs bind-mounted so auth and
-  sessions persist, `.git/hooks` and `opencode.json` pinned read-only.
+  sessions persist. `.git` metadata is read-only by default (`--git-rw` allows
+  commits, including from subdirectories and linked worktrees); a worktree's
+  `.git` pointer file and existing `.git/hooks`, `opencode.json`, and
+  `opencode.jsonc` files stay read-only even with `--git-rw`.
+- **Env:** the host environment is inherited (so agent API keys work); the
+  wrapper pins `HOME`/`PATH`/`TMPDIR`/`AGENT_*` and unsets
+  `OPENCODE_SERVER_PASSWORD`/`OPENCODE_PASSWORD` when running `opencode`.
 - **Preflight:** every run probes `https://example.com` and requires proxy
   denial (`403`) or no route (`000`). `~/.ssh` must be absent — or hold
-  only `known_hosts` under agent forwarding — and the sandbox config dir
-  must be absent.
+  only `known_hosts` under agent forwarding; `AGENT_SSH=1` opts into binding
+  it — and the sandbox config dir must be absent.
 - **Audit:** every proxied request appends
   `{"ts","decision","method","host","port","path"}` to
   `~/agent-stack/logs/egress.jsonl`, a host-owned trail outside the sandbox,
@@ -42,8 +57,9 @@ Run it from the project directory you want the agent to work in
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENT_NET` | `1` | `0` disables all egress (offline mode, preflight requires `000`) |
-| `AGENT_ALLOW_HOSTS` | built-in list | Replaces the allowlist entirely |
+| `AGENT_ALLOW_HOSTS` | built-in list | Replaces the allowlist entirely (empty keeps the default) |
 | `AGENT_EXTRA_HOSTS` | empty | Appended to the allowlist (LAN hosts, one-offs) |
+| `AGENT_SECRETS_FILE` | `~/.config/agent-sbx/secrets.env` | Override per-host secrets file |
 | `AGENT_SSH` | `0` | `1` bind-mounts `~/.ssh` read-only (see SSH) |
 | `SSH_AUTH_SOCK` | unset | Live agent socket is forwarded automatically (see SSH) |
 | `AGENT_LOG_FILE` | shared trail | Override audit log path |
@@ -74,15 +90,31 @@ Authentication, preferred first:
    allowlisted host. Prefer single-purpose keys. `known_hosts` must already
    cover the target (a read-only mount cannot learn new hosts).
 
+## Secrets
+
+Per-host credential headers live in `~/.config/agent-sbx/secrets.env`
+(override with `AGENT_SECRETS_FILE`). One entry per line; blank lines and
+`#` comments are ignored:
+
+```
+host|Header-Name|value
+```
+
+Host matching is exact and case-insensitive. The header replaces any existing
+header of the same name on forwarded non-CONNECT requests for that host;
+values are never written to the audit log. Keep the file private (mode 0600);
+it sits outside the sandbox with the rest of the wrapper config.
+
 ## Proxy notes
 
 Non-CONNECT requests are forwarded (never upgraded); header injection from
 the secrets file applies to that path only — CONNECT tunnels are opaque.
+Malformed request targets are denied with `400` and logged as `DENY`.
 
 ## Troubleshooting
 
-- `exec: opencode: not found`: opencode lives in `~/.opencode/bin`, which is
-  bind-mounted; reinstall opencode if the directory is missing.
+- `opencode requested but not found`: opencode lives in `~/.opencode/bin` or
+  `~/.local/bin`, both bind-mounted read-only; reinstall there.
 - `Preflight failed`: the proxy is unreachable or something answered for
   `example.com` — inspect with
   `agent-sbx sh -c 'curl -sS -o /dev/null -w "%{http_code}\n" https://example.com'`
