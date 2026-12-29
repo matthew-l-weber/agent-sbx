@@ -158,6 +158,58 @@ test_git_rw_makes_the_git_dir_writable_inside() {
     assert_contains "$output" "writable" "--git-rw must restore write access"
 }
 
+test_git_works_from_a_subdirectory_inside() {
+    make_repo
+    local root="$(pwd -P)"
+    mkdir -p sub
+    cd sub
+    in_sandbox 'git rev-parse --show-toplevel'
+    assert_status 0 "$status" "git must discover the repo from a subdirectory"
+    assert_contains "$output" "$root" "git must resolve the repository at its host path"
+}
+
+test_linked_worktree_git_works_inside() {
+    mkdir repo wt-parent
+    cd repo
+    make_repo
+    git worktree add -q ../wt-parent/wt -b wt
+    cd ../wt-parent/wt
+    local wt="$(pwd -P)"
+    mkdir -p sub
+    cd sub
+    in_sandbox 'git rev-parse --show-toplevel'
+    assert_status 0 "$status" "git must work from a linked worktree subdir"
+    assert_contains "$output" "$wt"
+    cd "$wt"
+    LAST_CMD='echo evil > .git 2>/dev/null && echo WRITABLE || echo readonly; git commit --allow-empty -qm inside && echo committed'
+    inside --git-rw
+    assert_contains "$output" "readonly" "worktree .git pointer must stay read-only"
+    assert_contains "$output" "committed" "--git-rw must allow commits in a linked worktree"
+}
+
+test_repo_config_and_hooks_are_read_only_inside() {
+    make_repo
+    printf '{}\n' > opencode.json
+    in_sandbox 'touch .git/hooks/canary 2>/dev/null && echo hooks-writable || echo hooks-ro; echo x >> opencode.json 2>/dev/null && echo config-writable || echo config-ro'
+    assert_contains "$output" "hooks-ro"
+    assert_contains "$output" "config-ro"
+    inside --git-rw
+    assert_contains "$output" "hooks-ro" "hooks must stay read-only under --git-rw"
+    assert_contains "$output" "config-ro" "opencode.json must stay read-only under --git-rw"
+}
+
+test_no_agent_state_hides_state_live() {
+    # Global on purpose: function locals vanish before the EXIT trap fires.
+    fake_home="$(mktemp -d)"
+    trap 'rm -rf -- "$fake_home"' EXIT
+    mkdir -p "$fake_home/.config/opencode"
+    printf 'token\n' >"$fake_home/.config/opencode/auth.json"
+    HOME="$fake_home" run_ai sh -c 'test -f "$HOME/.config/opencode/auth.json" && echo present || echo absent'
+    assert_contains "$output" "present" "default run should bind existing state"
+    HOME="$fake_home" run_ai --no-agent-state sh -c 'test -e "$HOME/.config/opencode" && echo present || echo absent'
+    assert_contains "$output" "absent" "--no-agent-state must hide state dirs"
+}
+
 # --------------------------------------------------------------------------- #
 # Network posture
 # --------------------------------------------------------------------------- #
@@ -232,6 +284,15 @@ test_malicious_allowlist_entries_match_nothing() {
     # the match the way a glob or regex would.
     AGENT_EXTRA_HOSTS='a*b' in_sandbox 'curl -sS --max-time 8 -o /dev/null https://example.com 2>/dev/null; echo "rc=$?"'
     assert_contains "$output" "rc=56" "denial must be a fast proxy 403, not a hang"
+}
+
+test_unlisted_ssh_port_is_denied() {
+    # SSH-over-CONNECT to anything not allowlisted must be refused before
+    # any dial happens. curl drives the identical CONNECT host:22 path a
+    # ProxyCommand would, with a deterministic exit code. Offline-safe.
+    AGENT_LOG_FILE="$PWD/audit.log" in_sandbox 'curl -sS --max-time 8 -o /dev/null https://notssh.test:22/ 2>/dev/null; echo "rc=$?"'
+    assert_contains "$output" "rc=56" "unlisted host:ssh-port must be denied fast"
+    assert_contains "$(grep '"host": "notssh.test"' "$PWD/audit.log")" '"decision": "DENY"'
 }
 
 test_tmpdir_defaults_sane() {
@@ -310,6 +371,49 @@ PY
     assert_status 0 "$status" "$output"
     assert_contains "$output" "jsonl-ok"
     grep -q '"decision": "DENY"' "$PWD/audit.log" || fail "preflight DENY must be logged"
+}
+
+test_secret_header_injection_uses_agent_secrets_file_override() {
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    local dir pid port i cleanup
+    dir="$(mktemp -d)"
+    cat >"$dir/echo.py" <<'PY'
+import http.server, json, socketserver, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps(dict(self.headers.items())).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    python3 "$dir/echo.py" "$dir/port" >"$dir/echo.out" 2>&1 &
+    pid=$!
+    printf -v cleanup 'kill %q 2>/dev/null || true; rm -rf -- %q' "$pid" "$dir"
+    trap "$cleanup" EXIT
+    for i in $(seq 1 100); do
+        [[ -s "$dir/port" ]] && break
+        sleep 0.05
+    done
+    [[ -s "$dir/port" ]] || { fail "echo server did not start: $(cat "$dir/echo.out" 2>/dev/null)"; return 1; }
+    port="$(cat "$dir/port")"
+    printf '127.0.0.1|X-Api-Key|topsecret123\n' >"$dir/secrets.env"
+    AGENT_ALLOW_HOSTS=127.0.0.1 AGENT_SECRETS_FILE="$dir/secrets.env" AGENT_LOG_FILE="$dir/audit.log" \
+        run_ai sh -c "NO_PROXY= no_proxy= curl -x http://127.0.0.1:8888 -sS --max-time 5 http://127.0.0.1:$port/ && echo"
+    assert_status 0 "$status"
+    assert_contains "$output" '"X-Api-Key": "topsecret123"' \
+        "AGENT_SECRETS_FILE header must be injected inside the sandbox"
+    assert_contains "$(cat "$dir/audit.log")" '"decision": "ALLOW"'
+    assert_not_contains "$(cat "$dir/audit.log")" "topsecret123" \
+        "secret values must never reach the audit log"
 }
 
 test_read_only_git_holds_through_a_symlinked_working_directory() {

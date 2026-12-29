@@ -76,6 +76,82 @@ test_linked_worktree_git_file_is_read_only() {
         "the worktree's .git file must be read-only"
 }
 
+test_git_hooks_and_opencode_configs_are_protected() {
+    make_repo
+    printf '{}\n' > opencode.json
+    printf '{}\n' > opencode.jsonc
+    dry_run bash
+    assert_contains "$output" "--ro-bind $PWD/.git/hooks $PWD/.git/hooks" \
+        "hooks must be pinned read-only"
+    assert_contains "$output" "--ro-bind $PWD/opencode.json $PWD/opencode.json" \
+        "opencode.json must be pinned read-only"
+    assert_contains "$output" "--ro-bind $PWD/opencode.jsonc $PWD/opencode.jsonc" \
+        "opencode.jsonc must be pinned read-only"
+    dry_run --git-rw bash
+    assert_contains "$output" "--ro-bind $PWD/.git/hooks $PWD/.git/hooks" \
+        "hooks must stay read-only under --git-rw"
+    assert_contains "$output" "--ro-bind $PWD/opencode.json $PWD/opencode.json" \
+        "opencode.json must stay read-only under --git-rw"
+    assert_contains "$output" "--ro-bind $PWD/opencode.jsonc $PWD/opencode.jsonc" \
+        "opencode.jsonc must stay read-only under --git-rw"
+}
+
+test_subdirectory_enables_cross_mount_git_discovery() {
+    make_repo
+    local root="$(pwd -P)"
+    mkdir -p sub
+    cd sub
+    dry_run bash
+    assert_contains "$output" "--ro-bind $root/.git $root/.git"
+    assert_contains "$output" "--setenv GIT_DISCOVERY_ACROSS_FILESYSTEM 1" \
+        "subdir must let git cross the bind mount boundary"
+    dry_run --git-rw bash
+    assert_contains "$output" "--bind $root/.git $root/.git" \
+        "--git-rw from a subdir must mount the repo git dir writable"
+    assert_contains "$output" "--ro-bind $root/.git/hooks $root/.git/hooks" \
+        "nested hooks must stay read-only under --git-rw"
+    assert_not_contains "$output" "--ro-bind $root/.git $root/.git " \
+        "--git-rw must not ro-bind the whole git dir"
+}
+
+test_linked_worktree_git_metadata_is_mounted_from_subdirs() {
+    mkdir repo wt-parent
+    cd repo
+    make_repo
+    local main="$(pwd -P)"
+    git worktree add -q ../wt-parent/wt -b wt
+    cd ../wt-parent/wt
+    local wt="$(pwd -P)"
+    mkdir -p sub
+    cd sub
+    dry_run bash
+    assert_contains "$output" "--ro-bind $main/.git $main/.git"
+    assert_contains "$output" "--ro-bind $wt/.git $wt/.git" \
+        "worktree .git file must be mounted read-only from a subdir"
+    assert_contains "$output" "--setenv GIT_DISCOVERY_ACROSS_FILESYSTEM 1"
+    dry_run --git-rw bash
+    assert_contains "$output" "--bind $main/.git $main/.git" \
+        "--git-rw must bind the common git dir writable"
+    assert_contains "$output" "--ro-bind $wt/.git $wt/.git" \
+        "worktree .git pointer must stay read-only even under --git-rw"
+    assert_contains "$output" "--ro-bind $main/.git/hooks $main/.git/hooks" \
+        "common-dir hooks must stay read-only under --git-rw"
+}
+
+test_linked_worktree_root_works_with_git_rw() {
+    mkdir repo wt-parent
+    cd repo
+    make_repo
+    local main="$(pwd -P)"
+    git worktree add -q ../wt-parent/wt -b wt
+    cd ../wt-parent/wt
+    dry_run --git-rw bash
+    assert_contains "$output" "--bind $main/.git $main/.git" \
+        "--git-rw must still expose the common git dir in a linked worktree"
+    assert_contains "$output" "--ro-bind $PWD/.git $PWD/.git" \
+        "worktree .git file must stay read-only"
+}
+
 test_symlinked_working_directory_binds_git_canonically() {
     # [ours] Unlike upstream this wrapper chdirs to the canonical path, so
     # the bind lands there too -- which is the path the agent actually uses.

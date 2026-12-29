@@ -32,7 +32,7 @@ FAILED_NAMES=()
 # that have nothing to do with the change under test. AGENT_LOG_FILE is
 # deliberately not scrubbed: it changes no behavior, only where the audit
 # goes, so a suite run can redirect it at a scratch file.
-unset AGENT_ALLOW_HOSTS AGENT_EXTRA_HOSTS AGENT_SSH SSH_AUTH_SOCK
+unset AGENT_ALLOW_HOSTS AGENT_EXTRA_HOSTS AGENT_SECRETS_FILE AGENT_SSH SSH_AUTH_SOCK
 export AGENT_NET=1
 
 # `requires` is called at the top of a test file to state what that file needs.

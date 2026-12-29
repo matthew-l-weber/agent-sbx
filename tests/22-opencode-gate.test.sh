@@ -55,6 +55,13 @@ test_server_warns_but_passes_through() {
     assert_contains "$r" "GATE-ARGV:opencode --server http://x run"
 }
 
+test_server_equals_form_warns_and_passes_through() {
+    local r
+    r=$(run_case "opencode v2.5.1" 0 opencode --server=http://x run)
+    assert_contains "$r" "wherever that server runs"
+    assert_contains "$r" "GATE-ARGV:opencode --server=http://x run"
+}
+
 test_version_flag_skips_the_probe() {
     local r
     r=$(run_case "garbage-no-version-here" 0 opencode --version)

@@ -63,6 +63,38 @@ test_ssh_opt_in_binds_read_only() {
     assert_contains "$output" "--ro-bind $HOME/.ssh $HOME/.ssh" "opt-in must be read-only"
 }
 
+test_no_agent_state_omits_all_state_binds() {
+    dry_run --no-agent-state bash
+    assert_contains "$output" "NO_AGENT_STATE=1" "flag must be visible in dry-run"
+    local d
+    for d in ".config/opencode" ".local/share/opencode" ".config/muse" ".local/share/muse" ".config/antigravity" ".local/share/antigravity" ".gemini/antigravity-cli" ".gemini/config" ".cache/antigravity"; do
+        assert_not_contains "$output" "$HOME/$d" "must not bind state dir with --no-agent-state: $d"
+    done
+}
+
+test_ssh_agent_forwarding_requires_a_live_socket() {
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    local fake_home="$PWD/fake-home" sock="$PWD/agent.sock"
+    mkdir -p "$fake_home/.ssh"
+    : >"$fake_home/.ssh/known_hosts"
+    HOME="$fake_home" dry_run bash
+    assert_not_contains "$output" "$fake_home/.ssh" \
+        "known_hosts must not cross without a live agent socket"
+    python3 - "$sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.close()
+PY
+    HOME="$fake_home" SSH_AUTH_SOCK="$sock" dry_run bash
+    assert_contains "$output" "--bind $sock /run/ssh-agent.sock" \
+        "live agent socket must be forwarded read-write"
+    assert_contains "$output" "--ro-bind $fake_home/.ssh/known_hosts $fake_home/.ssh/known_hosts" \
+        "known_hosts must ride along read-only"
+    assert_contains "$output" "--setenv SSH_AUTH_SOCK /run/ssh-agent.sock" \
+        "inner SSH_AUTH_SOCK must point at the forwarded socket"
+}
+
 test_every_agent_sets_a_command_to_run() {
     dry_run bash
     assert_contains "$output" " -- " "must produce a command"

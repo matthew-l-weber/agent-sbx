@@ -106,10 +106,13 @@ test_any_port_tunnels_with_audit() {
 }
 
 test_lan_ssh_when_configured() {
+    # TEST_LAN_SSH_HOST may carry a user (mlweber@host); only the host part
+    # enters the allowlist and audit trail.
     [[ -n "${TEST_LAN_SSH_HOST:-}" ]] || skip_test "set TEST_LAN_SSH_HOST to exercise LAN SSH"
-    AGENT_LOG_FILE="$PWD/audit.log" AGENT_EXTRA_HOSTS="$TEST_LAN_SSH_HOST" run_ai sh -c \
+    local ssh_host="${TEST_LAN_SSH_HOST##*@}"
+    AGENT_LOG_FILE="$PWD/audit.log" AGENT_EXTRA_HOSTS="$ssh_host" run_ai sh -c \
         "ssh -o BatchMode=yes -o PreferredAuthentications=none -o ConnectTimeout=8 -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888' $TEST_LAN_SSH_HOST 2>&1 | head -2"
-    assert_contains "$(grep "\"host\": \"$TEST_LAN_SSH_HOST\"" "$PWD/audit.log")" '"decision": "ALLOW"' "tunnel must open"
+    assert_contains "$(grep "\"host\": \"$ssh_host\"" "$PWD/audit.log")" '"decision": "ALLOW"' "tunnel must open"
     [[ "$output" == *"Permission denied"* || "$output" == *"Host key verification failed"* ]] ||
         fail "expected sshd to answer (auth outcome depends on host keys): $output"
 }

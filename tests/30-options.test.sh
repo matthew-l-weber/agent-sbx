@@ -18,6 +18,23 @@ test_no_arguments_prints_usage_and_fails() {
     assert_contains "$output" "Usage" "no args must print usage"
 }
 
+test_help_lists_environment_surface() {
+    run_ai --help
+    assert_status 0 "$status"
+    assert_contains "$output" "AGENT_SECRETS_FILE" "help must document the secrets override"
+    assert_contains "$output" "SSH_AUTH_SOCK" "help must document agent forwarding"
+}
+
+test_refuses_home_and_root_as_workspace() {
+    HOME="$PWD" dry_run bash
+    assert_status 1 "$status" "cwd == HOME must be refused"
+    assert_contains "$output" "Refusing"
+    cd /
+    dry_run bash
+    assert_status 1 "$status" "workspace / must be refused"
+    assert_contains "$output" "Refusing"
+}
+
 test_documented_flags_are_accepted() {
     run_ai --dry-run bash
     assert_status 0 "$status" "--dry-run is documented but not accepted"

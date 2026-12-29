@@ -13,7 +13,7 @@ Starting refs (pin new ports against these):
   env scrub (`AGENT_*`, `SSH_AUTH_SOCK`), leading `--dry-run`, and an
   online probe for the net tier.
 - ai-jail <https://github.com/akitaonrails/ai-jail> at
-  `c2a013385f6f6764f0ae1e4e77af7b01df7e654b> (2026-12-29, GPL-3.0).
+  `c2a013385f6f6764f0ae1e4e77af7b01df7e654b` (2026-12-29, GPL-3.0).
   Test names and behaviors were studied; every test here is original
   expression -- no ai-jail code was copied (see License below).
 
@@ -29,6 +29,7 @@ Starting refs (pin new ports against these):
 | 35-net | none | ai-bwrap 35-net (allowlist composition) |
 | 40-git | none | ai-bwrap 40-git (.git handling) |
 | 50-config | none | ai-bwrap 50-config (env-only surface) |
+| 55-proxy | none | ours (embedded proxy: allowlist, audit, injection) |
 | 60-confinement | bwrap | ai-bwrap 60 + ai-jail teardown/observability |
 | 65-net-live | net | ai-bwrap 65 + ai-jail filtered_egress |
 
@@ -46,7 +47,8 @@ VERBOSE=1 ./tests/run.sh       # print each test name as it runs
 
 Point the audit log at a scratch file so suite runs do not append to the
 shared log: `AGENT_LOG_FILE=$(mktemp) ./tests/run.sh`. Set
-`TEST_LAN_SSH_HOST` to exercise the LAN SSH test on hosts that have one.
+`TEST_LAN_SSH_HOST` to exercise the LAN SSH test on hosts that have one
+(a `user@host` form is accepted).
 
 ## Porting guide
 
@@ -94,10 +96,6 @@ do the same, so capture those to a file with a `timeout` guard instead.
 - Config files, drop-ins, precedence: env-only configuration.
 - ai-jail profiles/devin/onboarding/TUI/product/macOS/pty/rlimit/forge:
   no such surface. `port_forwarding` is a tracked gap (no host-port relay).
-- Live header-injection test: needs an `AGENT_SECRETS_FILE` override so the
-  suite can inject without touching the real secrets file (offered follow-up;
-  injection itself was proven manually against an echoing upstream).
-
 ## ai-jail triage
 
 Ported (behavioral parity, original code): `filtered_egress` matching
