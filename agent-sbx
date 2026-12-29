@@ -1,8 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Wrapper options come first; anything else (agent + its args) passes through.
+DRY_RUN=0
+NO_AGENT_STATE=0
+GIT_RW=0
+print_help() {
+  cat <<'EOF'
+Usage: agent-sbx [options] [--] <command> [args...]
+
+Options:
+  --dry-run           Print the sandbox command without running it.
+  --no-agent-state    Run without agent state directories.
+  --git-rw            Allow writes to .git (default: read-only).
+  -h, --help          Print this help and exit.
+
+Environment:
+  AGENT_NET=0         Offline mode: no proxy, no network.
+  AGENT_SSH=1         Bind ~/.ssh read-only (keys become readable).
+  AGENT_ALLOW_HOSTS   Replace the default egress allowlist.
+  AGENT_EXTRA_HOSTS   Append to the default egress allowlist.
+  AGENT_LOG_FILE      Redirect the JSONL audit log.
+EOF
+}
+while [[ $# -gt 0 ]]; do
+  case "${1:-}" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --no-agent-state) NO_AGENT_STATE=1; shift ;;
+    --git-rw) GIT_RW=1; shift ;;
+    -h|--help) print_help; exit 0 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
 if [[ $# -lt 1 ]]; then
-  echo "Usage: agent-sbx <opencode|agy|muse> [args...]" >&2
+  echo "Usage: agent-sbx [--dry-run] [--no-agent-state] [--git-rw] [--] <opencode|agy|muse> [args...]" >&2
   exit 1
 fi
 
@@ -31,23 +64,27 @@ SECRETS_FILE="$CONFIG_DIR/secrets.env"
 # (O_APPEND, one line per event) so all sandbox egress is in a single trail.
 LOG_FILE="${AGENT_LOG_FILE:-$HOME/agent-stack/logs/egress.jsonl}"
 
-mkdir -p "$CONFIG_DIR"
-chmod 700 "$CONFIG_DIR"
-mkdir -p "$(dirname -- "$LOG_FILE")"
+if [[ "$DRY_RUN" == "0" ]]; then
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  mkdir -p "$(dirname -- "$LOG_FILE")"
+fi
 
 RUN_DIR="$(mktemp -d /tmp/agent-sbx.XXXXXX)"
 PROXY_PID=""
 HOST_RELAY_PID=""
+BWRAP_PID=""
 cleanup() {
   [[ -n "$HOST_RELAY_PID" ]] && kill "$HOST_RELAY_PID" 2>/dev/null || true
   [[ -n "$PROXY_PID" ]] && kill "$PROXY_PID" 2>/dev/null || true
+  [[ -n "$BWRAP_PID" ]] && kill "$BWRAP_PID" 2>/dev/null || true
   rm -rf "$RUN_DIR"
 }
 trap cleanup EXIT
 
 SOCK_PATH="$RUN_DIR/proxy.sock"
 
-if [[ "$AGENT_NET" == "1" ]]; then
+if [[ "$AGENT_NET" == "1" && "$DRY_RUN" == "0" ]]; then
   cat >"$RUN_DIR/proxy.py" <<'PY'
 """Fail-closed egress proxy: allowlist + header injection + JSONL audit log.
 
@@ -288,40 +325,50 @@ if len(sys.argv) > 1:
 srv.serve_forever()
 PY
 
+  command -v python3 >/dev/null 2>&1 || { echo "proxy failed to start: python3 not found in PATH" >&2; exit 1; }
+  command -v socat >/dev/null 2>&1 || { echo "proxy relay failed to start: socat not found in PATH" >&2; exit 1; }
   ALLOW_HOSTS="$ALLOW_HOSTS" SECRETS_FILE="$SECRETS_FILE" LOG_FILE="$LOG_FILE" \
     PROXY_HOST="127.0.0.1" PROXY_PORT="0" \
-    python3 "$RUN_DIR/proxy.py" "$RUN_DIR/proxy.port" &
+    python3 "$RUN_DIR/proxy.py" "$RUN_DIR/proxy.port" \
+    </dev/null >>"$RUN_DIR/proxy.log" 2>&1 &
   PROXY_PID=$!
 
   for _ in $(seq 1 50); do
     [[ -s "$RUN_DIR/proxy.port" ]] && break
     sleep 0.05
   done
+  [[ -s "$RUN_DIR/proxy.port" ]] || { echo "proxy failed to start: port file never appeared (see $RUN_DIR/proxy.log)" >&2; exit 1; }
   PROXY_PORT="$(cat "$RUN_DIR/proxy.port")"
 
-  socat "UNIX-LISTEN:${SOCK_PATH},fork,mode=600" "TCP:127.0.0.1:${PROXY_PORT}" &
+  socat "UNIX-LISTEN:${SOCK_PATH},fork,mode=600" "TCP:127.0.0.1:${PROXY_PORT}" \
+    </dev/null >>"$RUN_DIR/relay.log" 2>&1 &
   HOST_RELAY_PID=$!
 
   for _ in $(seq 1 50); do
     [[ -S "$SOCK_PATH" ]] && break
     sleep 0.05
   done
+  [[ -S "$SOCK_PATH" ]] || { echo "proxy relay failed to start: socket never appeared (see $RUN_DIR/relay.log)" >&2; exit 1; }
 fi
 
 # Per-agent session state (never mounts ~/.config/agent-sbx or ~/.ssh)
 STATE_MOUNTS=()
-for dir in \
-  "$HOME/.config/opencode" \
-  "$HOME/.local/share/opencode" \
-  "$HOME/.config/muse" \
-  "$HOME/.local/share/muse" \
-  "$HOME/.config/antigravity" \
-  "$HOME/.local/share/antigravity" \
-  "$HOME/.gemini"; do
-  if [[ -d "$dir" ]]; then
-    STATE_MOUNTS+=(--bind "$dir" "$dir")
-  fi
-done
+if [[ "$NO_AGENT_STATE" == "0" ]]; then
+  for dir in \
+    "$HOME/.config/opencode" \
+    "$HOME/.local/share/opencode" \
+    "$HOME/.config/muse" \
+    "$HOME/.local/share/muse" \
+    "$HOME/.config/antigravity" \
+    "$HOME/.local/share/antigravity" \
+    "$HOME/.gemini/antigravity-cli" \
+    "$HOME/.gemini/config" \
+    "$HOME/.cache/antigravity"; do
+    if [[ -d "$dir" ]]; then
+      STATE_MOUNTS+=(--bind "$dir" "$dir")
+    fi
+  done
+fi
 
 # SSH keys: opt-in read-only bind (AGENT_SSH=1 only; default hides ~/.ssh).
 SSH_MOUNTS=()
@@ -356,16 +403,51 @@ for p in ".git/hooks" "opencode.json"; do
   fi
 done
 
+# A path printed by `git -C "$PROJECT_DIR" rev-parse`, made absolute
+# (adapted from ai-bwrap, MIT). Plain --git-common-dir, never
+# --path-format=absolute: old git echoes unknown flags instead of failing.
+git_path_abs() {
+  local p="$1"
+  if [[ "$p" == /* ]]; then
+    [[ -e "$p" ]] && printf '%s\n' "$p"
+  elif [[ -d "$PROJECT_DIR/$p" ]]; then
+    (cd -- "$PROJECT_DIR" && cd -- "$p" && pwd -P)
+  elif [[ -e "$PROJECT_DIR/$p" ]]; then
+    p="$(cd -- "$PROJECT_DIR" && cd -- "$(dirname -- "$p")" && pwd -P)/${p##*/}" &&
+      printf '%s\n' "$p"
+  else
+    return 1
+  fi
+}
+
+# Mount git metadata read-only unless --git-rw was given, so the agent can
+# edit tracked files but cannot rewrite history. PROJECT_DIR is already
+# canonical (pwd -P) and the sandbox chdirs there, so canonical paths are
+# exactly what the agent uses -- no symlink remapping needed.
+GIT_MOUNTS=()
+if [[ "$GIT_RW" == "0" ]] && git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_COMMON_DIR="$(git_path_abs "$(git -C "$PROJECT_DIR" rev-parse --git-common-dir)")" ||
+    { echo "cannot resolve the repository's git directory from $PROJECT_DIR" >&2; exit 1; }
+  GIT_MOUNTS+=(--ro-bind "$GIT_COMMON_DIR" "$GIT_COMMON_DIR")
+  # A linked worktree's .git is a file naming its git dir; rewritten, it
+  # would point git on the host at a git dir of the agent's choosing.
+  git_top="$(git -C "$PROJECT_DIR" rev-parse --show-toplevel)"
+  if [[ -f "$git_top/.git" && "$git_top/.git" == "$PROJECT_DIR"/* ]]; then
+    GIT_MOUNTS+=(--ro-bind "$git_top/.git" "$git_top/.git")
+  fi
+fi
+
 SOCKET_MOUNTS=()
 if [[ "$AGENT_NET" == "1" ]]; then
   SOCKET_MOUNTS+=(--ro-bind "$SOCK_PATH" /run/agent-proxy.sock)
 fi
 
-exec bwrap \
+BWRAP_ARGS=(
   --die-with-parent \
   --new-session \
   --unshare-pid \
   --unshare-net \
+  --unshare-all \
   --ro-bind /usr /usr \
   --ro-bind /etc /etc \
   --symlink usr/bin /bin \
@@ -383,15 +465,26 @@ exec bwrap \
   "${SSH_AGENT_MOUNTS[@]}" \
   --bind "$PROJECT_DIR" "$PROJECT_DIR" \
   "${PROTECT_MOUNTS[@]}" \
+  "${GIT_MOUNTS[@]}" \
   "${SOCKET_MOUNTS[@]}" \
   --chdir "$PROJECT_DIR" \
   --setenv HOME "$HOME" \
   --setenv PATH "$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin" \
+  --setenv TMPDIR /tmp \
   --setenv AGENT_NET "$AGENT_NET" \
   --setenv AGENT_SSH "$AGENT_SSH" \
   --setenv SSH_AUTH_SOCK "$SSH_AUTH_SOCK_INSIDE" \
-  --setenv AGENT_ALLOW_HOSTS "$ALLOW_HOSTS" \
-  -- /bin/bash -euo pipefail -c '
+  --setenv AGENT_ALLOW_HOSTS "$ALLOW_HOSTS"
+  --setenv AGY_CLI_FORCE_FILE_TOKEN_STORAGE 1
+)
+
+# bwrap options must precede the `--` separator (see below): anything appended
+# after it would become the sandboxed command's arguments instead.
+# opencode2 server passwords must never cross into the sandbox (see inner gate).
+if [[ "$(basename -- "${1:-}")" == "opencode" ]]; then
+  BWRAP_ARGS+=(--unsetenv OPENCODE_SERVER_PASSWORD --unsetenv OPENCODE_PASSWORD)
+fi
+BWRAP_ARGS+=(-- /bin/bash -euo pipefail -c '
     # 1. Verify workspace is readable and host secrets/logs are absent
     test -r "$PWD"
     if [[ "$AGENT_SSH" != "1" && -e "$HOME/.ssh" ]]; then
@@ -432,6 +525,57 @@ exec bwrap \
       fi
     fi
 
+    # OPENCODE-GATE-BEGIN (extracted by tests/22-opencode-gate.test.sh; keep double-quotes only)
+    # OpenCode 2 runs tools in a background server process. Without
+    # --standalone the client would use a shared host server and every tool
+    # would run outside this sandbox, so v2 gets the flag automatically.
+    if [[ "$(basename -- "${1:-}")" == "opencode" ]]; then
+      if ! command -v opencode >/dev/null 2>&1; then
+        echo "opencode requested but not found (install to ~/.opencode/bin or ~/.local/bin)" >&2
+        exit 1
+      fi
+      OPENCODE_NEED=detect
+      OPENCODE_SERVER=0
+      for OPENCODE_ARG in "$@"; do case "$OPENCODE_ARG" in
+        --standalone) OPENCODE_NEED=user ;;
+        --server) OPENCODE_NEED=user; OPENCODE_SERVER=1 ;;
+        --version|-V|--help|-h) OPENCODE_NEED=skip ;;
+      esac; done
+      if [[ "$OPENCODE_NEED" == "detect" ]]; then
+        OPENCODE_MAJOR="$(opencode --version 2>/dev/null | grep -oE "[0-9]+" | head -1)" || OPENCODE_MAJOR=""
+        case "$OPENCODE_MAJOR" in
+          1) OPENCODE_NEED=skip ;;
+          2) ;;
+          *) echo "warning: cannot determine opencode major version; assuming v2" >&2 ;;
+        esac
+      fi
+      if [[ "$OPENCODE_SERVER" == "1" ]]; then
+        echo "warning: --server runs tools wherever that server runs, not necessarily in this sandbox" >&2
+      fi
+      if [[ "$OPENCODE_NEED" == "detect" ]]; then
+        OPENCODE_FIRST="$1"; shift; set -- "$OPENCODE_FIRST" --standalone "$@"
+      fi
+    fi
+    # OPENCODE-GATE-END
+
     exec "$@"
-  ' _ "$@"
+  ' _ "$@")
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  printf 'AGENT_NET=%s AGENT_SSH=%s NO_AGENT_STATE=%s\nALLOW_HOSTS=%s\nLOG_FILE=%s\n' \
+    "$AGENT_NET" "$AGENT_SSH" "$NO_AGENT_STATE" "$ALLOW_HOSTS" "$LOG_FILE"
+  printf '%q ' bwrap "${BWRAP_ARGS[@]}"
+  printf '\n'
+  exit 0
+fi
+# Child, not exec, so the EXIT trap fires and the proxy, relay, and RUN_DIR
+# are always cleaned up. Signals forward so timeout(1) and Ctrl-C still
+# terminate the session promptly.
+bwrap "${BWRAP_ARGS[@]}" &
+BWRAP_PID=$!
+trap 'kill -TERM "$BWRAP_PID" 2>/dev/null' TERM INT
+rc=0
+wait "$BWRAP_PID" || rc=$?
+trap - TERM INT
+exit "$rc"
 
