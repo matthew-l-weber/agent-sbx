@@ -131,7 +131,9 @@ test_usrmerge_paths_resolve() {
 
 test_only_loopback_by_default() {
     in_sandbox 'grep -c : /proc/net/dev'
-    local ifaces="${output//[!0-9]/}"
+    local clean ifaces
+    clean="$(grep -v '^agent-sbx: ' <<<"$output" || true)"
+    ifaces="${clean//[!0-9]/}"
     assert_eq "1" "$ifaces" "default run must leave only lo"
 }
 
@@ -406,7 +408,7 @@ PY
     [[ -s "$dir/port" ]] || { fail "echo server did not start: $(cat "$dir/echo.out" 2>/dev/null)"; return 1; }
     port="$(cat "$dir/port")"
     printf '127.0.0.1|X-Api-Key|topsecret123\n' >"$dir/secrets.env"
-    AGENT_ALLOW_HOSTS=127.0.0.1 AGENT_SECRETS_FILE="$dir/secrets.env" AGENT_LOG_FILE="$dir/audit.log" \
+    AGENT_ALLOW_HOSTS=127.0.0.1 AGENT_ALLOW_PORTS="*" AGENT_SECRETS_FILE="$dir/secrets.env" AGENT_LOG_FILE="$dir/audit.log" \
         run_ai sh -c "NO_PROXY= no_proxy= curl -x http://127.0.0.1:8888 -sS --max-time 5 http://127.0.0.1:$port/ && echo"
     assert_status 0 "$status"
     assert_contains "$output" '"X-Api-Key": "topsecret123"' \
@@ -425,4 +427,45 @@ test_read_only_git_holds_through_a_symlinked_working_directory() {
     cd link
     in_sandbox 'touch .git/canary 2>/dev/null && echo WRITABLE || echo readonly'
     assert_contains "$output" "readonly" ".git must be read-only at the path the agent uses"
+}
+
+test_ports_default_deny_is_actionable() {
+    # [ours] A denied port must say so and name AGENT_ALLOW_PORTS. Plain
+    # HTTP: curl prints GET-denial bodies but swallows CONNECT-denial ones.
+    AGENT_LOG_FILE="$PWD/audit.log" run_ai sh -c 'curl -sS --max-time 8 http://github.com:22/ 2>&1'
+    assert_contains "$output" "not allowed" "denial must state the policy"
+    assert_contains "$output" "AGENT_ALLOW_PORTS" "denial must name the fix"
+    assert_contains "$(grep '"host": "github.com"' "$PWD/audit.log")" '"decision": "DENY"'
+}
+
+test_env_allowlist_holds_live() {
+    # [ours] Curated vars cross, unknown ones do not, live.
+    OPENAI_API_KEY=sk-live-test FROB_UNLISTED_XYZ=1 run_ai sh -c 'echo "key=${OPENAI_API_KEY:-absent} frob=${FROB_UNLISTED_XYZ:-absent}"'
+    assert_contains "$output" "key=sk-live-test" "curated vars must cross"
+    assert_contains "$output" "frob=absent" "unknown vars must not cross"
+}
+
+test_state_changes_are_reported_at_exit() {
+    # [ours] Bound-state writes must be visible, not silent. The fake home
+    # lives beside the project, not inside it: the wrapper creates its own
+    # config dir under $HOME, and the inner guard requires it absent inside.
+    mkdir -p proj fakehome/.config/opencode
+    echo v1 >fakehome/.config/opencode/history.jsonl
+    local fake_home="$PWD/fakehome"
+    cd proj
+    HOME="$fake_home" run_ai sh -c 'echo v2 >>"$HOME/.config/opencode/history.jsonl"; echo wrote; touch "$HOME/.config/opencode/newfile"; echo touched'
+    assert_contains "$output" "wrote"
+    assert_contains "$output" "state modified: $fake_home/.config/opencode/history.jsonl"
+    assert_contains "$output" "state added: $fake_home/.config/opencode/newfile"
+}
+
+test_state_config_pin_holds_live() {
+    # [ours] The ro pin must hold for real writes, not just dry output.
+    # Fake home beside the project (see the state-report test).
+    mkdir -p proj fakehome/.config/opencode
+    echo '{}' >fakehome/.config/opencode/opencode.json
+    local fake_home="$PWD/fakehome"
+    cd proj
+    HOME="$fake_home" run_ai sh -c 'echo X >>"$HOME/.config/opencode/opencode.json" 2>/dev/null && echo WRITABLE || echo readonly'
+    assert_contains "$output" "readonly" "pinned config must stay read-only live"
 }

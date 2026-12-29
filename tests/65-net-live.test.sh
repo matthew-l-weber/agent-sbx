@@ -25,6 +25,7 @@ PY
     sleep 0.5
 }
 
+# This host's LAN source address, or empty without a default route.
 host_lan_address() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }'
 }
@@ -96,11 +97,10 @@ test_ip_literal_allowed_when_listed() {
 }
 
 test_any_port_tunnels_with_audit() {
-    # Deliberate divergence from ai-jail (which names ports): allowlisted
-    # hosts tunnel any port, which is what makes SSH-over-CONNECT possible.
-    # The port is always on the audit record.
+    # Ports are allowlisted too (default 80,443): SSH-over-CONNECT needs an
+    # explicit AGENT_ALLOW_PORTS=22. The port is always on the audit record.
     # stdin must stay open through the CONNECT; instant EOF aborts it.
-    AGENT_LOG_FILE="$PWD/audit.log" run_ai sh -c '(sleep 6; echo) | timeout 8 socat - PROXY:127.0.0.1:github.com:22,proxyport=8888 2>/dev/null | head -1'
+    AGENT_LOG_FILE="$PWD/audit.log" AGENT_ALLOW_PORTS="22" run_ai sh -c '(sleep 6; echo) | timeout 8 socat - PROXY:127.0.0.1:github.com:22,proxyport=8888 2>/dev/null | head -1'
     assert_contains "$output" "SSH" "expected an SSH banner through the tunnel"
     assert_contains "$(grep '"host": "github.com"' "$PWD/audit.log" | grep 22)" '"decision": "ALLOW"'
 }
@@ -110,9 +110,16 @@ test_lan_ssh_when_configured() {
     # enters the allowlist and audit trail.
     [[ -n "${TEST_LAN_SSH_HOST:-}" ]] || skip_test "set TEST_LAN_SSH_HOST to exercise LAN SSH"
     local ssh_host="${TEST_LAN_SSH_HOST##*@}"
-    AGENT_LOG_FILE="$PWD/audit.log" AGENT_EXTRA_HOSTS="$ssh_host" run_ai sh -c \
+    AGENT_LOG_FILE="$PWD/audit.log" AGENT_ALLOW_PORTS="22" AGENT_EXTRA_HOSTS="$ssh_host" run_ai sh -c \
         "ssh -o BatchMode=yes -o PreferredAuthentications=none -o ConnectTimeout=8 -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888' $TEST_LAN_SSH_HOST 2>&1 | head -2"
     assert_contains "$(grep "\"host\": \"$ssh_host\"" "$PWD/audit.log")" '"decision": "ALLOW"' "tunnel must open"
     [[ "$output" == *"Permission denied"* || "$output" == *"Host key verification failed"* ]] ||
         fail "expected sshd to answer (auth outcome depends on host keys): $output"
+}
+
+test_wildcard_allows_global_egress() {
+    # [ours] Lives here, not 55-proxy: a positive wildcard case needs a
+    # globally-routable target, which only exists with real internet.
+    AGENT_LOG_FILE="$PWD/audit.log" AGENT_ALLOW_HOSTS="*" run_ai sh -c 'curl -sS --max-time 10 -o /dev/null https://github.com 2>/dev/null; echo done' >/dev/null
+    assert_contains "$(grep '"host": "github.com"' "$PWD/audit.log")" '"decision": "ALLOW"'
 }

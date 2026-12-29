@@ -37,3 +37,27 @@ test_star_via_extra() {
     AGENT_EXTRA_HOSTS="*" dry_run bash
     assert_contains "$output" "raw.githubusercontent.com,*"
 }
+
+test_host_proxy_vars_are_scrubbed() {
+    dry_run bash
+    for v in HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy; do
+        assert_contains "$output" "--unsetenv $v" "host proxy $v must be scrubbed at bwrap level"
+    done
+}
+
+test_sandbox_sets_proxy_vars_including_lowercase() {
+    dry_run bash
+    assert_contains "$output" 'export NO_PROXY="localhost,127.0.0.1,::1"'
+    assert_contains "$output" 'export http_proxy="$HTTP_PROXY"'
+    assert_contains "$output" 'export https_proxy="$HTTPS_PROXY"'
+    assert_contains "$output" 'export no_proxy="$NO_PROXY"'
+    assert_contains "$output" 'export ALL_PROXY="$HTTP_PROXY"'
+    assert_contains "$output" 'export all_proxy="$HTTP_PROXY"'
+}
+
+test_default_ports_are_web_only() {
+    dry_run bash
+    assert_contains "$output" "ALLOW_PORTS=80,443"
+    AGENT_ALLOW_PORTS="22,443" dry_run bash
+    assert_contains "$output" "ALLOW_PORTS=22,443"
+}

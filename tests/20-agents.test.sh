@@ -99,3 +99,16 @@ test_every_agent_sets_a_command_to_run() {
     dry_run bash
     assert_contains "$output" " -- " "must produce a command"
 }
+
+test_state_config_pins_are_read_only() {
+    # [ours] User-authored agent configs inside state binds must not be
+    # rewritable by the agent persistently.
+    local fake_home="$PWD/fakehome"
+    mkdir -p "$fake_home/.config/opencode"
+    touch "$fake_home/.config/opencode/opencode.json"
+    HOME="$fake_home" dry_run bash
+    assert_contains "$output" "--bind $fake_home/.config/opencode $fake_home/.config/opencode" \
+        "state dir must still bind read-write"
+    assert_contains "$output" "--ro-bind $fake_home/.config/opencode/opencode.json $fake_home/.config/opencode/opencode.json" \
+        "config inside state must pin read-only"
+}

@@ -83,6 +83,8 @@ test_git_hooks_and_opencode_configs_are_protected() {
     dry_run bash
     assert_contains "$output" "--ro-bind $PWD/.git/hooks $PWD/.git/hooks" \
         "hooks must be pinned read-only"
+    assert_contains "$output" "--ro-bind $PWD/.git/config $PWD/.git/config" \
+        "git config must be pinned read-only"
     assert_contains "$output" "--ro-bind $PWD/opencode.json $PWD/opencode.json" \
         "opencode.json must be pinned read-only"
     assert_contains "$output" "--ro-bind $PWD/opencode.jsonc $PWD/opencode.jsonc" \
@@ -90,6 +92,8 @@ test_git_hooks_and_opencode_configs_are_protected() {
     dry_run --git-rw bash
     assert_contains "$output" "--ro-bind $PWD/.git/hooks $PWD/.git/hooks" \
         "hooks must stay read-only under --git-rw"
+    assert_contains "$output" "--ro-bind $PWD/.git/config $PWD/.git/config" \
+        "git config must stay read-only under --git-rw"
     assert_contains "$output" "--ro-bind $PWD/opencode.json $PWD/opencode.json" \
         "opencode.json must stay read-only under --git-rw"
     assert_contains "$output" "--ro-bind $PWD/opencode.jsonc $PWD/opencode.jsonc" \
@@ -163,4 +167,48 @@ test_symlinked_working_directory_binds_git_canonically() {
     dry_run bash
     assert_contains "$output" "--ro-bind $real/.git $real/.git" \
         "the read-only bind must land where the agent works"
+}
+
+test_forged_worktree_pointer_is_refused() {
+    # [ours] A .git file pointing at a git dir that never registered this
+    # worktree could otherwise mount (and rewrite) arbitrary metadata.
+    mkdir victim && (cd victim && make_repo)
+    mkdir forge
+    echo "gitdir: $PWD/victim/.git" >forge/.git
+    cd forge
+    dry_run bash
+    assert_status 1 "$status" "forged pointer must be refused"
+    assert_contains "$output" "refusing: " "refusal must say why"
+    assert_contains "$output" "--no-git" "refusal must name the bypass"
+    assert_not_contains "$output" "--bind $PWD/victim/.git" "forged metadata must not be mounted"
+    assert_not_contains "$output" "--ro-bind $PWD/victim/.git" "forged metadata must not be mounted"
+}
+
+test_no_git_mounts_no_metadata() {
+    # [ours] Escape hatch for forged pointers and repos that should stay
+    # invisible to the agent.
+    make_repo
+    dry_run --no-git bash
+    assert_status 0 "$status"
+    assert_not_contains "$output" "--ro-bind $PWD/.git" "no metadata must mount"
+    assert_not_contains "$output" "--bind $PWD/.git " "no metadata must mount"
+    assert_contains "$output" "git mounts disabled (--no-git)"
+}
+
+test_git_mount_mode_is_announced() {
+    # [ours] Silent remounts are how metadata quietly becomes writable.
+    make_repo
+    dry_run bash
+    assert_contains "$output" "agent-sbx: git metadata read-only: $PWD/.git"
+    dry_run --git-rw bash
+    assert_contains "$output" "agent-sbx: git metadata writable (--git-rw): $PWD/.git"
+}
+
+test_poisoned_git_env_does_not_redirect_discovery() {
+    # [ours] Resolver calls sanitize the environment: attacker-set pointers
+    # must not choose which git dir gets mounted.
+    make_repo
+    GIT_DIR=/nonexistent/evil.git GIT_CONFIG_GLOBAL=/nonexistent/evil.conf dry_run bash
+    assert_contains "$output" "--ro-bind $PWD/.git $PWD/.git" \
+        "poisoned vars must not redirect discovery"
 }

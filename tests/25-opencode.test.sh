@@ -11,7 +11,11 @@ test_password_vars_unset_before_the_separator() {
     # Placement matters, not just presence: appended after `--` these would
     # become the agent's own arguments instead of bwrap options.
     dry_run opencode
-    assert_contains "$output" "--unsetenv OPENCODE_PASSWORD -- /bin/bash" \
+    assert_contains "$output" "--unsetenv OPENCODE_PASSWORD" \
+        "server-password unsets must be present"
+    # The separator must come after all bwrap options, including unsets.
+    before="${output%% -- /bin/bash*}"
+    assert_contains "$before" "--unsetenv OPENCODE_PASSWORD" \
         "server-password unsets must precede the command separator"
 }
 
@@ -21,9 +25,17 @@ test_password_vars_are_never_set() {
     assert_not_contains "$output" "--setenv OPENCODE_PASSWORD"
 }
 
-test_unsetenv_only_for_opencode() {
+test_password_vars_are_unset_for_every_command() {
     dry_run bash
-    assert_not_contains "$output" "OPENCODE_SERVER_PASSWORD"
+    assert_contains "$output" "--unsetenv OPENCODE_SERVER_PASSWORD"         "server passwords must not cross for any command"
+    assert_contains "$output" "--unsetenv OPENCODE_PASSWORD"         "server passwords must not cross for any command"
+}
+
+test_dangerous_host_vars_are_scrubbed() {
+    dry_run bash
+    for v in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT BASH_ENV ENV PROMPT_COMMAND CDPATH SHELLOPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH IFS; do
+        assert_contains "$output" "--unsetenv $v" "must scrub $v"
+    done
 }
 
 test_service_registration_hidden_by_construction() {

@@ -4,10 +4,12 @@
 
 requires none
 
+# Print the embedded proxy source between the PROXY-BEGIN/END markers.
 extract_proxy() {
     awk '/PROXY-BEGIN/{flag=1;next}/PROXY-END/{flag=0}flag' "$AGENT_SBX"
 }
 
+# Track background proxy/echo servers so EXIT always reaps them.
 BG_PIDS=()
 cleanup_bg() {
     local p
@@ -17,14 +19,16 @@ cleanup_bg() {
 }
 
 start_proxy() {
-    # start_proxy ALLOW_HOSTS SECRETS_FILE LOG_FILE
+    # start_proxy ALLOW_HOSTS SECRETS_FILE LOG_FILE [PORTS]
+    # PORTS defaults to 80,443 like the wrapper; "*" allows all (the echo
+    # tests need it: the echo server's port is random).
     command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
     trap cleanup_bg EXIT
-    local allow="$1" secrets="$2" log="$3" dir i
+    local allow="$1" secrets="$2" log="$3" ports="${4:-80,443}" dir i
     dir="$(mktemp -d "$PWD/proxy.XXXXXX")"
     PROXY_DIR="$dir"
     extract_proxy >"$PROXY_DIR/proxy.py"
-    ALLOW_HOSTS="$allow" SECRETS_FILE="$secrets" LOG_FILE="$log" \
+    ALLOW_HOSTS="$allow" ALLOW_PORTS="$ports" SECRETS_FILE="$secrets" LOG_FILE="$log" \
         PROXY_HOST=127.0.0.1 PROXY_PORT=0 \
         python3 "$PROXY_DIR/proxy.py" "$PROXY_DIR/port" \
         >"$PROXY_DIR/proxy.out" 2>&1 &
@@ -40,6 +44,7 @@ start_proxy() {
     PROXY_PORT="$(cat "$PROXY_DIR/port")"
 }
 
+# Start a localhost echo server (path+headers as JSON); sets ECHO_PORT/ECHO_DIR.
 start_echo() {
     command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
     trap cleanup_bg EXIT
@@ -129,6 +134,8 @@ test_malformed_connect_returns_400_and_proxy_stays_up() {
         assert_contains "$out" "400 Bad Request" "malformed target '$target'"
     done
     assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$out" "malformed CONNECT target" "denial must say what was wrong"
+    assert_contains "$(cat audit.log)" '"reason"' "denials must carry a reason"
     out="$(proxy_request $'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n')"
     assert_contains "$out" "403 Forbidden" "proxy must still answer after bad requests"
 }
@@ -136,7 +143,7 @@ test_malformed_connect_returns_400_and_proxy_stays_up() {
 test_allowed_http_request_is_forwarded_and_audited() {
     start_echo
     : >audit.log
-    start_proxy "127.0.0.1" "" "$PWD/audit.log"
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
     local req out
     printf -v req 'GET http://127.0.0.1:%s/hello?q=1 HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n' \
         "$ECHO_PORT" "$ECHO_PORT"
@@ -152,7 +159,7 @@ test_secret_header_injected_and_never_audited() {
     start_echo
     : >audit.log
     printf '# comment\n\n127.0.0.1|X-Api-Key|topsecret123\n' >secrets.env
-    start_proxy "127.0.0.1" "$PWD/secrets.env" "$PWD/audit.log"
+    start_proxy "127.0.0.1" "$PWD/secrets.env" "$PWD/audit.log" "*"
     local req out
     printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nX-Api-Key: attacker\r\nConnection: close\r\n\r\n' \
         "$ECHO_PORT" "$ECHO_PORT"
@@ -173,14 +180,86 @@ test_suffix_trick_is_denied() {
     assert_contains "$(cat audit.log)" '"decision": "DENY"'
 }
 
-test_wildcard_allows_and_logs() {
+test_wildcard_denies_non_global_ip() {
+    # [ours] `*` is for public egress: loopback, LAN, and metadata IPs stay
+    # out unless listed explicitly.
     start_echo
     : >audit.log
-    start_proxy "*" "" "$PWD/audit.log"
+    start_proxy "*" "" "$PWD/audit.log" "*"
     local req out
     printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n' \
         "$ECHO_PORT" "$ECHO_PORT"
     out="$(proxy_request "$req")"
-    assert_contains "$out" "200 OK"
-    assert_contains "$(cat audit.log)" '"decision": "ALLOW"'
+    assert_contains "$out" "403 Forbidden" "wildcard must not reach loopback"
+    assert_contains "$out" "list the IP explicitly" "denial must name the fix"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+}
+
+test_explicit_name_never_resolves_to_loopback() {
+    : >audit.log
+    start_proxy "localhost" "" "$PWD/audit.log"
+    local out
+    out="$(proxy_request $'CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n')"
+    assert_contains "$out" "403 Forbidden" "explicit names must not reach loopback"
+    assert_contains "$out" "loopback/link-local" "denial must name the reason"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+}
+
+test_explicit_ip_dials_directly() {
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local out
+    out="$(proxy_request $'CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n')"
+    assert_contains "$out" "502" "explicit IP must dial (refused here), not deny"
+    assert_contains "$(cat audit.log)" '"decision": "ALLOW"' "explicit IP dial is allowed"
+}
+
+test_high_port_denied_by_default_connect() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log"
+    local req out
+    printf -v req 'CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: 127.0.0.1:%s\r\n\r\n' "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "403 Forbidden"
+    assert_contains "$out" "AGENT_ALLOW_PORTS" "denial must name the fix"
+}
+
+test_high_port_denied_by_default_forward() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log"
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\n\r\n' "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "403 Forbidden" "forward path must enforce ports too"
+}
+
+test_star_ports_tunnel_connect() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local req out
+    printf -v req 'CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: 127.0.0.1:%s\r\n\r\n' "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "200" "star ports must tunnel high ports"
+}
+
+test_malformed_ports_refuses_to_start() {
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    local bad dir rc
+    for bad in "abc" "80,*" "0" "99999"; do
+        dir="$PWD/badports.$bad"
+        mkdir -p "$dir"
+        extract_proxy >"$dir/proxy.py"
+        ALLOW_HOSTS="" ALLOW_PORTS="$bad" SECRETS_FILE="" LOG_FILE="" \
+            PROXY_HOST=127.0.0.1 PROXY_PORT=0 \
+            python3 "$dir/proxy.py" "$dir/port" >"$dir/out" 2>&1 &
+        local pid=$!
+        rc=0
+        wait "$pid" || rc=$?
+        assert_status 1 "$rc" "ALLOW_PORTS=$bad must refuse to start"
+        assert_contains "$(cat "$dir/out")" "invalid port" "refusal must say why"
+        [[ ! -s "$dir/port" ]] || fail "no port file must appear for ALLOW_PORTS=$bad"
+    done
 }
