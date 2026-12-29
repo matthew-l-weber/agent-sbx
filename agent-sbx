@@ -47,8 +47,8 @@ if [[ $# -lt 1 ]]; then
 fi
 
 PROJECT_DIR="$(pwd -P)"
-if [[ "$PROJECT_DIR" == "$HOME" || "$PROJECT_DIR" == "/" ]]; then
-  echo "Refusing to mount \$HOME or / read-write." >&2
+if [[ "$PROJECT_DIR" == "$HOME" || "$HOME" == "$PROJECT_DIR"/* || "$PROJECT_DIR" == "/" ]]; then
+  echo "Refusing to mount \$HOME, a path inside it, or / read-write." >&2
   exit 1
 fi
 
@@ -59,6 +59,18 @@ fi
 DEFAULT_ALLOW_HOSTS="github.com,registry.npmjs.org,opencode.ai,googleapis.com,api.meta.ai,raw.githubusercontent.com"
 ALLOW_HOSTS="${AGENT_ALLOW_HOSTS:-$DEFAULT_ALLOW_HOSTS${AGENT_EXTRA_HOSTS:+,$AGENT_EXTRA_HOSTS}}"
 ALLOW_PORTS="${AGENT_ALLOW_PORTS:-80,443}"
+if [[ "$ALLOW_PORTS" != "*" ]]; then
+  IFS=',' read -ra _ports <<< "$ALLOW_PORTS"
+  for _raw in "${_ports[@]}"; do
+    # Trim like the proxy does; force base 10 so leading zeros are decimal.
+    _p="${_raw#"${_raw%%[![:space:]]*}"}"
+    _p="${_p%"${_p##*[![:space:]]}"}"
+    [[ "$_p" =~ ^[0-9]+$ ]] && (( 10#$_p >= 1 && 10#$_p <= 65535 )) || {
+      echo "agent-sbx: invalid AGENT_ALLOW_PORTS value: $_raw (want 1-65535, comma-separated, or *)" >&2
+      exit 1
+    }
+  done
+fi
 AGENT_NET="${AGENT_NET:-1}"
 # Opt-in SSH key access (default OFF -- private keys stay hidden otherwise; see agent forwarding below).
 # AGENT_SSH=1 bind-mounts ~/.ssh read-only so the session can ssh/git-over-
@@ -592,10 +604,12 @@ STATE_DIRS=(
 )
 STATE_MOUNTS=()
 STATE_PROTECT_MOUNTS=()
+SNAPSHOT_DIRS=()
 if [[ "$NO_AGENT_STATE" == "0" ]]; then
   for dir in "${STATE_DIRS[@]}"; do
     if [[ -d "$dir" ]]; then
       STATE_MOUNTS+=(--bind "$dir" "$dir")
+      SNAPSHOT_DIRS+=("$dir")
     fi
   done
   # Pin user-authored configs inside state binds: the agent must not rewrite
@@ -653,7 +667,17 @@ git_path_abs() {
 }
 
 repo_git() {
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_NAMESPACE -u GIT_INDEX_FILE -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git -C "$PROJECT_DIR" "$@"
+  local -a scrub=(
+    -u GIT_DIR -u GIT_WORK_TREE -u GIT_NAMESPACE -u GIT_INDEX_FILE
+    -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
+    -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS
+    -u GIT_PROXY_COMMAND -u GIT_EXTERNAL_DIFF -u GIT_EDITOR -u GIT_PAGER
+  )
+  local k
+  while IFS='=' read -r k _; do
+    [[ "$k" == GIT_CONFIG_KEY_* || "$k" == GIT_CONFIG_VALUE_* ]] && scrub+=(-u "$k")
+  done < <(env)
+  env "${scrub[@]}" GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git -C "$PROJECT_DIR" "$@"
 }
 
 # Mount git metadata read-only unless --git-rw was given, so the agent can
@@ -771,7 +795,7 @@ for _v in $(compgen -e); do
   case "$_v" in PWD|OLDPWD|SHLVL|_) ;; *) ENV_DROPPED+=("$_v") ;; esac
 done
 if [[ "${#ENV_DROPPED[@]}" -gt 0 ]]; then
-  echo "agent-sbx: env dropped: ${ENV_DROPPED[*]} (add names to AGENT_EXTRA_ENV to pass through)" >&2
+  echo "agent-sbx: env dropped (${#ENV_DROPPED[@]} names): ${ENV_DROPPED[*]} (set AGENT_EXTRA_ENV=name1,name2 to pass through)" >&2
 fi
 
 BWRAP_ARGS=(
@@ -926,14 +950,16 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 # Bound-state snapshot for the exit-time change report (mtime+size: fast,
-# best-effort visibility, not tamper-evident).
+# best-effort visibility, not tamper-evident). Only dirs actually bound.
 snapshot_state() {
-  for dir in "${STATE_DIRS[@]}"; do
+  for dir in "${SNAPSHOT_DIRS[@]}"; do
     [[ -d "$dir" ]] || continue
     find "$dir" -type f -printf '%p\t%s\t%T@\n' 2>/dev/null
   done | LC_ALL=C sort
 }
-snapshot_state >"$RUN_DIR/state.before"
+if [[ "${#SNAPSHOT_DIRS[@]}" -gt 0 ]]; then
+  snapshot_state >"$RUN_DIR/state.before"
+fi
 
 # Foreground, not background: `&` would redirect the sandbox's stdin from
 # /dev/null and ignore SIGINT/SIGQUIT, breaking every interactive session.
