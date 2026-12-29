@@ -50,6 +50,17 @@ shared log: `AGENT_LOG_FILE=$(mktemp) ./tests/run.sh`. Set
 `TEST_LAN_SSH_HOST` to exercise the LAN SSH test on hosts that have one
 (a `user@host` form is accepted).
 
+## CI reference environment
+
+`.github/workflows/test.yml` runs the suite on push and pull request. The
+runner is pinned to `ubuntu-24.04`; the workflow installs `bubblewrap`,
+`socat`, and `curl`, enables unprivileged user namespaces (same sysctl as
+bubblewrap's own CI), and runs with a scratch audit log. The job fails on
+any file-level tier skip, so a runner that cannot sandbox fails loudly
+instead of green. Expected CI-only skips, all test-level: the LAN SSH
+test (no `TEST_LAN_SSH_HOST`), agent-binary tests (no agent installed),
+and ssh tests needing a host `~/.ssh`.
+
 ## Porting guide
 
 Upstream CLI maps to ours as: `ai-bwrap <agent> [flags] -- [cmd]` becomes
