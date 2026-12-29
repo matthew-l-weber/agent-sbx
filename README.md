@@ -54,6 +54,9 @@ Run it from the project directory you want the agent to work in
   `~/agent-stack/logs/egress.jsonl`, a host-owned trail outside the sandbox,
   so egress from every session is greppable in one place:
   `grep '"decision":"DENY"' ~/agent-stack/logs/egress.jsonl | tail`.
+- **Proxy limits:** request line and header lines are capped (8 KiB each),
+  total headers 64 KiB / 100 headers max, and request/response bodies 10 MiB;
+  oversize/malformed input is denied with a 4xx/5xx and an audit reason.
 
 ## Environment
 
