@@ -341,3 +341,124 @@ test_response_too_large_returns_502() {
     assert_contains "$out" "502" "oversized response must be rejected"
     assert_contains "$(cat audit.log)" 'response exceeds limit'
 }
+
+test_request_line_too_large_returns_400() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(python3 - "$PROXY_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(b"GET /" + b"a" * 9000 + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "oversized request line must be rejected"
+    assert_contains "$out" "request line too large"
+}
+
+test_header_line_too_large_returns_400() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(python3 - "$PROXY_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Big: " + b"a" * 9000 + b"\r\n\r\n")
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "oversized header line must be rejected"
+    assert_contains "$out" "request header line too large"
+}
+
+test_too_many_headers_returns_400() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(python3 - "$PROXY_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+hdrs = b"".join(f"X-H{i}: v\r\n".encode() for i in range(120))
+s.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n" + hdrs + b"\r\n")
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "too many headers must be rejected"
+    assert_contains "$out" "too many request headers"
+}
+
+test_total_headers_too_large_returns_400() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(python3 - "$PROXY_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+# many medium headers to exceed MAX_HEADER_BYTES (64k) without any single line > 8k
+hdrs = b"".join((f"X-H{i}: " + ("a" * 1000) + "\r\n").encode() for i in range(80))
+s.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n" + hdrs + b"\r\n")
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "oversized header block must be rejected"
+    assert_contains "$out" "request headers too large"
+}
+
+test_chunk_header_line_too_large_returns_400() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local out
+    out="$(python3 - "$PROXY_PORT" "$ECHO_PORT" <<'PY'
+import socket, sys
+port, echo_port = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+req = (
+    b"POST http://127.0.0.1:" + str(echo_port).encode() + b"/ HTTP/1.1\r\n"
+    b"Host: 127.0.0.1:" + str(echo_port).encode() + b"\r\n"
+    b"Transfer-Encoding: chunked\r\n"
+    b"Connection: close\r\n\r\n" +
+    b"a" * 9000 + b"\r\n"
+)
+s.sendall(req)
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "oversized chunk header line must be rejected"
+    assert_contains "$out" "chunk header line too large"
+}
