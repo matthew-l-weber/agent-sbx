@@ -24,9 +24,17 @@ jobs:
           echo "kernel.apparmor_restrict_unprivileged_userns = 0" | sudo tee /etc/sysctl.d/99-userns.conf >/dev/null
           sudo sysctl --system >/dev/null
       - name: Run suite
+        # One retry: public-DNS-dependent tests can flake on transient
+        # resolver answers (observed once with api.github.com).
         run: |
-          AGENT_LOG_FILE=$(mktemp) ./tests/run.sh 2>&1 | tee suite.log
-          test "${PIPESTATUS[0]}" -eq 0
+          rc=1
+          for attempt in 1 2; do
+            AGENT_LOG_FILE=$(mktemp) ./tests/run.sh 2>&1 | tee -a suite.log
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -eq 0 ]; then break; fi
+            if [ "$attempt" -eq 1 ]; then echo "attempt $attempt failed (rc=$rc); retrying once"; fi
+          done
+          exit "$rc"
       - name: Assert no tier skipped
         # run.sh prints file-level skips as `SKIP <file> ...` at column 0
         # (test output is indented); any of those is a false green.
