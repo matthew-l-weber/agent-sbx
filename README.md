@@ -100,3 +100,7 @@ the secrets file applies to that path only — CONNECT tunnels are opaque.
 - Stale `proxy.py`/`socat` processes after killed sessions: the `EXIT` trap
   normally reaps them; leftovers can be found via `ps -ef | grep agent-sbx`
   and killed by PID.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
