@@ -35,6 +35,8 @@ live copy at `~/.local/bin/agent-sbx` must match it (`cp` + `bash -n` +
   malformed-request 400s). Secret values must never reach the audit log.
 - CLI shape: leading wrapper flags, `--` separator, everything else passes
   through verbatim. Config is env vars (`AGENT_*`), documented in `--help`.
+- Wrapper diagnostics go to stderr with the `agent-sbx: ` prefix (greppable,
+  filterable); agent stdout stays clean for exact-match assertions.
 - Embedded code (opencode gate, proxy) carries `BEGIN`/`END` markers so
   tests can extract it; keep marker text stable.
 

@@ -20,7 +20,7 @@ agent-sbx opencode   # or: agent-sbx muse | agent-sbx agy
 Wrapper flags must precede the command; unknown flags and everything after
 `--` pass through to the agent verbatim. Flags: `--dry-run` prints the `bwrap`
 command instead of running it; `--no-agent-state` mounts no agent credentials
-(logged-out run); `--git-rw` allows `.git` writes (commits, staging) that are
+(logged-out run); `--no-git` mounts no git metadata; `--git-rw` allows `.git` writes (commits, staging) that are
 read-only by default; `-h`/`--help` prints the full help. OpenCode 2 gets
 `--standalone` automatically so its tools cannot escape to a shared host
 server.
@@ -38,16 +38,19 @@ Run it from the project directory you want the agent to work in
   sessions persist. `.git` metadata is read-only by default (`--git-rw` allows
   commits, including from subdirectories and linked worktrees); a worktree's
   `.git` pointer file and existing `.git/hooks`, `opencode.json`, and
-  `opencode.jsonc` files stay read-only even with `--git-rw`.
-- **Env:** the host environment is inherited (so agent API keys work); the
-  wrapper pins `HOME`/`PATH`/`TMPDIR`/`AGENT_*` and unsets
-  `OPENCODE_SERVER_PASSWORD`/`OPENCODE_PASSWORD` when running `opencode`.
+  `opencode.jsonc` files stay read-only even with `--git-rw`. User-authored
+  `opencode.json[c]` inside state dirs is pinned too, and any bound-state
+  change prints at exit.
+- **Env:** only a curated allowlist crosses (locale, `SHELL`/`PAGER`,
+  provider API keys, agent config) plus `AGENT_EXTRA_ENV` names; dropped
+  names print with the fix. The wrapper pins `HOME`/`PATH`/`TMPDIR`/`AGENT_*`
+  and scrubs server passwords plus shell/git injection vectors regardless.
 - **Preflight:** every run probes `https://example.com` and requires proxy
   denial (`403`) or no route (`000`). `~/.ssh` must be absent — or hold
   only `known_hosts` under agent forwarding; `AGENT_SSH=1` opts into binding
   it — and the sandbox config dir must be absent.
 - **Audit:** every proxied request appends
-  `{"ts","decision","method","host","port","path"}` to
+  `{"ts","decision","method","host","port","path","reason"}` to
   `~/agent-stack/logs/egress.jsonl`, a host-owned trail outside the sandbox,
   so egress from every session is greppable in one place:
   `grep '"decision":"DENY"' ~/agent-stack/logs/egress.jsonl | tail`.
@@ -59,6 +62,8 @@ Run it from the project directory you want the agent to work in
 | `AGENT_NET` | `1` | `0` disables all egress (offline mode, preflight requires `000`) |
 | `AGENT_ALLOW_HOSTS` | built-in list | Replaces the allowlist entirely (empty keeps the default) |
 | `AGENT_EXTRA_HOSTS` | empty | Appended to the allowlist (LAN hosts, one-offs) |
+| `AGENT_ALLOW_PORTS` | `80,443` | CONNECT ports the proxy dials (`*` allows all) |
+| `AGENT_EXTRA_ENV` | empty | Extra host env names to pass into the sandbox |
 | `AGENT_SECRETS_FILE` | `~/.config/agent-sbx/secrets.env` | Override per-host secrets file |
 | `AGENT_SSH` | `0` | `1` bind-mounts `~/.ssh` read-only (see SSH) |
 | `SSH_AUTH_SOCK` | unset | Live agent socket is forwarded automatically (see SSH) |
@@ -69,6 +74,11 @@ Default allowlist: `github.com`, `registry.npmjs.org`, `opencode.ai`,
 exact-or-subdomain, case-insensitive. A single `*` entry allows (and logs)
 everything — debugging aid; the preflight switches to reachability mode.
 
+Ports default to `80,443` (`AGENT_ALLOW_PORTS`; `*` allows all — the SSH
+examples below need `22`). Dial policy: explicit IPs dial as listed;
+explicit names resolve but never to loopback/link-local; `*` additionally
+refuses private/non-global addresses. Denials name the fix.
+
 ## SSH from the sandbox
 
 Raw TCP has no route inside, so SSH must ride an HTTP `CONNECT` tunnel:
@@ -78,7 +88,8 @@ ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888' host
 git -c core.sshCommand="ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888'" fetch
 ```
 
-The target must be allowlisted (`AGENT_EXTRA_HOSTS="<your-lan-host>"`).
+The target must be allowlisted (`AGENT_EXTRA_HOSTS="<your-lan-host>"`) and
+its port allowed (`AGENT_ALLOW_PORTS="22,80,443"` — the default is web-only).
 Authentication, preferred first:
 
 1. **Agent forwarding (recommended):** `eval "$(ssh-agent -s)"` +
