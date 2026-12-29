@@ -197,6 +197,10 @@ if secrets_path and os.path.isfile(secrets_path):
 LOG_FILE = os.environ.get("LOG_FILE", "")
 LOG_LOCK = threading.Lock()
 MAX_BODY_SIZE = 10 * 1024 * 1024
+MAX_REQUEST_LINE = 8192
+MAX_HEADER_LINE = 8192
+MAX_HEADERS = 100
+MAX_HEADER_BYTES = 65536
 
 def normalize_host(host: str) -> str:
     return host.strip().lower().rstrip(".")
@@ -294,15 +298,19 @@ def read_chunked(rfile, limit: int = MAX_BODY_SIZE) -> bytes:
     chunks = []
     total = 0
     while True:
-        line = rfile.readline(65536)
+        line = rfile.readline(MAX_HEADER_LINE + 2)
         if not line:
             raise ValueError("truncated chunked request body")
+        if len(line) > MAX_HEADER_LINE or not line.endswith(b"\n"):
+            raise ValueError("chunk header line too large")
         size = int(line.split(b";", 1)[0].strip(), 16)
         if size == 0:
             while True:
-                trailer = rfile.readline(65536)
-                if trailer in (b"\r\n", b"\n", b""):
+                trailer = rfile.readline(MAX_HEADER_LINE + 2)
+                if not trailer or trailer in (b"\r\n", b"\n"):
                     break
+                if len(trailer) > MAX_HEADER_LINE or not trailer.endswith(b"\n"):
+                    raise ValueError("chunk trailer line too large")
             return b"".join(chunks)
         if total + size > limit:
             raise ValueError("request body too large")
@@ -367,19 +375,42 @@ def _error(wfile, code, detail):
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        line = self.rfile.readline(65536).decode("latin1").strip()
+        line = self.rfile.readline(MAX_REQUEST_LINE + 2)
+        if not line:
+            return
+        if len(line) > MAX_REQUEST_LINE or not line.endswith(b"\n"):
+            _error(self.wfile, 400, "request line too large")
+            return
+        line = line.decode("latin1", "replace").strip()
         if not line:
             return
         parts = line.split()
         if len(parts) < 3:
+            _error(self.wfile, 400, "malformed request line")
             return
         method, target, _ = parts[0], parts[1], parts[2]
 
         headers = {}
+        header_bytes = 0
+        header_count = 0
         while True:
-            hline = self.rfile.readline(65536).decode("latin1")
+            hline = self.rfile.readline(MAX_HEADER_LINE + 2)
+            if not hline:
+                break
+            header_bytes += len(hline)
+            if len(hline) > MAX_HEADER_LINE or not hline.endswith(b"\n"):
+                _error(self.wfile, 400, "request header line too large")
+                return
+            if header_bytes > MAX_HEADER_BYTES:
+                _error(self.wfile, 400, "request headers too large")
+                return
+            hline = hline.decode("latin1", "replace")
             if hline in ("\r\n", "\n", ""):
                 break
+            header_count += 1
+            if header_count > MAX_HEADERS:
+                _error(self.wfile, 400, "too many request headers")
+                return
             if ":" in hline:
                 k, v = hline.split(":", 1)
                 headers[k.strip()] = v.strip()
@@ -492,7 +523,7 @@ class Handler(socketserver.StreamRequestHandler):
                     raise ValueError("request body too large")
                 body = self.rfile.read(length) if length > 0 else None
         except (ValueError, OSError) as exc:
-            if "too large" in str(exc):
+            if str(exc) == "request body too large":
                 log_event("DENY", method, host, port, clean_path, reason="request body exceeds limit")
                 _error(self.wfile, 413, "request body exceeds 10 MiB limit (split the request)")
             else:
