@@ -55,7 +55,8 @@ shared log: `AGENT_LOG_FILE=$(mktemp) ./tests/run.sh`. Set
 `.github/workflows/test.yml` runs the suite on push and pull request. The
 runner is pinned to `ubuntu-24.04`; the workflow installs `bubblewrap`,
 `socat`, and `curl`, enables unprivileged user namespaces (same sysctl as
-bubblewrap's own CI), and runs with a scratch audit log. The job fails on
+bubblewrap's own CI), and runs with a scratch audit log. The suite runs once, with a single
+retry on failure (transient public-DNS flakes). The job fails on
 any file-level tier skip, so a runner that cannot sandbox fails loudly
 instead of green. Expected CI-only skips, all test-level: the LAN SSH
 test (no `TEST_LAN_SSH_HOST`), agent-binary tests (no agent installed),
