@@ -21,6 +21,8 @@ Environment:
   AGENT_ALLOW_HOSTS   Replace the default egress allowlist.
   AGENT_EXTRA_HOSTS   Append to the default egress allowlist.
   AGENT_LOG_FILE      Redirect the JSONL audit log.
+  AGENT_SECRETS_FILE  Override the per-host secrets file.
+  SSH_AUTH_SOCK       Live agent socket to forward into the sandbox.
 EOF
 }
 while [[ $# -gt 0 ]]; do
@@ -59,7 +61,7 @@ AGENT_NET="${AGENT_NET:-1}"
 # ~/.ssh/known_hosts on the host (a read-only mount cannot learn new hosts).
 AGENT_SSH="${AGENT_SSH:-0}"
 CONFIG_DIR="$HOME/.config/agent-sbx"
-SECRETS_FILE="$CONFIG_DIR/secrets.env"
+SECRETS_FILE="${AGENT_SECRETS_FILE:-$CONFIG_DIR/secrets.env}"
 # Shared audit log with the devcontainer egress-proxy: both append JSONL here
 # (O_APPEND, one line per event) so all sandbox egress is in a single trail.
 LOG_FILE="${AGENT_LOG_FILE:-$HOME/agent-stack/logs/egress.jsonl}"
@@ -73,19 +75,29 @@ fi
 RUN_DIR="$(mktemp -d /tmp/agent-sbx.XXXXXX)"
 PROXY_PID=""
 HOST_RELAY_PID=""
-BWRAP_PID=""
+TERM_CAUGHT=""
 cleanup() {
   [[ -n "$HOST_RELAY_PID" ]] && kill "$HOST_RELAY_PID" 2>/dev/null || true
   [[ -n "$PROXY_PID" ]] && kill "$PROXY_PID" 2>/dev/null || true
-  [[ -n "$BWRAP_PID" ]] && kill "$BWRAP_PID" 2>/dev/null || true
   rm -rf "$RUN_DIR"
 }
 trap cleanup EXIT
+# Forward SIGTERM to a running sandbox (a plain kill reaches only this
+# shell). TERM during boot just sets a flag the pre-launch check honors.
+forward_term() {
+  local c comm
+  for c in $(cat /proc/$$/task/*/children 2>/dev/null); do
+    comm="$(cat /proc/$c/comm 2>/dev/null)" || continue
+    [[ "$comm" == bwrap ]] && kill -TERM "$c" 2>/dev/null || true
+  done
+}
+trap 'TERM_CAUGHT=1; forward_term' TERM
 
 SOCK_PATH="$RUN_DIR/proxy.sock"
 
 if [[ "$AGENT_NET" == "1" && "$DRY_RUN" == "0" ]]; then
   cat >"$RUN_DIR/proxy.py" <<'PY'
+# PROXY-BEGIN (extracted by tests/55-proxy.test.sh; markers are Python comments)
 """Fail-closed egress proxy: allowlist + header injection + JSONL audit log.
 
 Stdlib only. Embedded VERBATIM in ~/.local/bin/agent-sbx (heredoc) -- keep
@@ -137,16 +149,38 @@ if secrets_path and os.path.isfile(secrets_path):
                 continue
             parts = line.split("|", 2)
             if len(parts) == 3:
-                INJECT[parts[0].strip().lower()] = (parts[1].strip(), parts[2].strip())
+                host = parts[0].strip().lower().rstrip(".")
+                INJECT[host] = (parts[1].strip(), parts[2].strip())
 
 LOG_FILE = os.environ.get("LOG_FILE", "")
 LOG_LOCK = threading.Lock()
 
+def normalize_host(host: str) -> str:
+    return host.strip().lower().rstrip(".")
+
 def allowed(host: str) -> bool:
     if ALLOW_ALL:
         return True
-    host = host.lower().rstrip(".")
+    host = normalize_host(host)
     return any(host == a or host.endswith("." + a) for a in ALLOW)
+
+def parse_connect_target(target: str):
+    # CONNECT uses authority-form: host:port or [ipv6]:port.
+    if target.startswith("["):
+        host, sep, rest = target[1:].partition("]")
+        if not sep or not rest.startswith(":"):
+            raise ValueError("malformed IPv6 authority")
+        port_s = rest[1:]
+    else:
+        host, sep, port_s = target.partition(":")
+        if not sep:
+            port_s = ""
+    if not host.strip():
+        raise ValueError("missing host")
+    port = int(port_s or "443")
+    if not 1 <= port <= 65535:
+        raise ValueError("port out of range")
+    return host.strip(), port
 
 def get_header(headers: dict, name: str, default: str = "") -> str:
     lname = name.lower()
@@ -210,8 +244,12 @@ class Handler(socketserver.StreamRequestHandler):
                 headers[k.strip()] = v.strip()
 
         if method.upper() == "CONNECT":
-            host, _, port_s = target.partition(":")
-            port = int(port_s or "443")
+            try:
+                host, port = parse_connect_target(target)
+            except (ValueError, OverflowError):
+                log_event("DENY", method, target, 0)
+                self.wfile.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
             if not allowed(host):
                 log_event("DENY", method, host, port)
                 self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
@@ -219,7 +257,7 @@ class Handler(socketserver.StreamRequestHandler):
             log_event("ALLOW", method, host, port)
             try:
                 upstream = socket.create_connection((host, port), timeout=10)
-            except OSError:
+            except (OSError, OverflowError):
                 self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 return
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -239,16 +277,27 @@ class Handler(socketserver.StreamRequestHandler):
                 upstream.close()
             return
 
-        parsed = urllib.parse.urlsplit(target)
+        try:
+            parsed = urllib.parse.urlsplit(target)
+        except ValueError:
+            log_event("DENY", method, target, 0)
+            self.wfile.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            return
         scheme = (parsed.scheme or "http").lower()
-        host = parsed.hostname or get_header(headers, "Host").split(":")[0]
+        host = parsed.hostname
+        if not host:
+            host_header = get_header(headers, "Host")
+            if host_header.startswith("["):
+                host = host_header[1:].partition("]")[0]
+            else:
+                host = host_header.split(":", 1)[0]
+        host = normalize_host(host)
         default_port = 443 if scheme == "https" else 80
         try:
-            port = parsed.port or default_port
+            resolved_port = parsed.port
+            port = resolved_port if resolved_port is not None else default_port
         except ValueError:
-            host = host or ""
-            port = default_port
-            log_event("DENY", method, host, port, parsed.path or "/")
+            log_event("DENY", method, host, default_port, parsed.path or "/")
             self.wfile.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             return
         clean_path = parsed.path or "/"
@@ -279,8 +328,8 @@ class Handler(socketserver.StreamRequestHandler):
                 "content-length", "transfer-encoding",
             )
         }
-        if host.lower() in INJECT:
-            hk, hv = INJECT[host.lower()]
+        if host in INJECT:
+            hk, hv = INJECT[host]
             out_headers = {k: v for k, v in out_headers.items() if k.lower() != hk.lower()}
             out_headers[hk] = hv
 
@@ -323,6 +372,7 @@ if len(sys.argv) > 1:
     with open(sys.argv[1], "w", encoding="utf-8") as pf:
         pf.write(str(srv.server_address[1]))
 srv.serve_forever()
+# PROXY-END
 PY
 
   command -v python3 >/dev/null 2>&1 || { echo "proxy failed to start: python3 not found in PATH" >&2; exit 1; }
@@ -395,14 +445,6 @@ if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
   SSH_AUTH_SOCK_INSIDE="/run/ssh-agent.sock"
 fi
 
-# Protect repo config/hook paths from agent modification
-PROTECT_MOUNTS=()
-for p in ".git/hooks" "opencode.json"; do
-  if [[ -e "$PROJECT_DIR/$p" ]]; then
-    PROTECT_MOUNTS+=(--ro-bind "$PROJECT_DIR/$p" "$PROJECT_DIR/$p")
-  fi
-done
-
 # A path printed by `git -C "$PROJECT_DIR" rev-parse`, made absolute
 # (adapted from ai-bwrap, MIT). Plain --git-common-dir, never
 # --path-format=absolute: old git echoes unknown flags instead of failing.
@@ -423,17 +465,51 @@ git_path_abs() {
 # Mount git metadata read-only unless --git-rw was given, so the agent can
 # edit tracked files but cannot rewrite history. PROJECT_DIR is already
 # canonical (pwd -P) and the sandbox chdirs there, so canonical paths are
-# exactly what the agent uses -- no symlink remapping needed.
+# exactly what the agent uses -- no symlink remapping needed. Metadata outside
+# the project bind (subdirectories, linked worktrees) must still be mounted;
+# --git-rw mounts it read-write there. A worktree's .git file stays read-only
+# even with --git-rw: rewritten, it would point host git at a git dir of the
+# agent's choosing.
 GIT_MOUNTS=()
-if [[ "$GIT_RW" == "0" ]] && git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  GIT_COMMON_DIR="$(git_path_abs "$(git -C "$PROJECT_DIR" rev-parse --git-common-dir)")" ||
+GIT_COMMON_DIR=""
+GIT_ACROSS_FS=0
+if env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_COMMON_DIR="$(git_path_abs "$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$PROJECT_DIR" rev-parse --git-common-dir)")" ||
     { echo "cannot resolve the repository's git directory from $PROJECT_DIR" >&2; exit 1; }
-  GIT_MOUNTS+=(--ro-bind "$GIT_COMMON_DIR" "$GIT_COMMON_DIR")
-  # A linked worktree's .git is a file naming its git dir; rewritten, it
-  # would point git on the host at a git dir of the agent's choosing.
-  git_top="$(git -C "$PROJECT_DIR" rev-parse --show-toplevel)"
-  if [[ -f "$git_top/.git" && "$git_top/.git" == "$PROJECT_DIR"/* ]]; then
+  git_top="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$PROJECT_DIR" rev-parse --show-toplevel)"
+  if [[ "$GIT_RW" == "0" ]]; then
+    GIT_MOUNTS+=(--ro-bind "$GIT_COMMON_DIR" "$GIT_COMMON_DIR")
+  elif [[ "$GIT_COMMON_DIR" != "$PROJECT_DIR" && "$GIT_COMMON_DIR" != "$PROJECT_DIR"/* ]]; then
+    GIT_MOUNTS+=(--bind "$GIT_COMMON_DIR" "$GIT_COMMON_DIR")
+  fi
+  if [[ -f "$git_top/.git" ]]; then
     GIT_MOUNTS+=(--ro-bind "$git_top/.git" "$git_top/.git")
+  fi
+  # A subdirectory is a bind mount, so git's default discovery stops at the
+  # filesystem boundary before reaching the repo's .git in the parent dir.
+  if [[ "$git_top" != "$PROJECT_DIR" ]]; then
+    GIT_ACROSS_FS=1
+  fi
+fi
+
+# Protect repo config/hook paths from agent modification. Applied after
+# GIT_MOUNTS so hooks nested under a writable --git-rw metadata bind stay ro.
+PROTECT_MOUNTS=()
+for p in ".git/hooks" ".git/config" "opencode.json" "opencode.jsonc"; do
+  if [[ -e "$PROJECT_DIR/$p" ]]; then
+    PROTECT_MOUNTS+=(--ro-bind "$PROJECT_DIR/$p" "$PROJECT_DIR/$p")
+  fi
+done
+if [[ -n "$GIT_COMMON_DIR" && -d "$GIT_COMMON_DIR/hooks" &&
+      "$GIT_COMMON_DIR/hooks" != "$PROJECT_DIR/.git/hooks" ]]; then
+  PROTECT_MOUNTS+=(--ro-bind "$GIT_COMMON_DIR/hooks" "$GIT_COMMON_DIR/hooks")
+fi
+
+# Even under --git-rw, git config can redirect hooks (core.hooksPath) or
+# define filters/fsmonitor commands, so keep it read-only alongside hooks.
+if [[ -n "$GIT_COMMON_DIR" && -f "$GIT_COMMON_DIR/config" ]]; then
+  if [[ "$GIT_COMMON_DIR/config" != "$PROJECT_DIR/.git/config" ]]; then
+    PROTECT_MOUNTS+=(--ro-bind "$GIT_COMMON_DIR/config" "$GIT_COMMON_DIR/config")
   fi
 fi
 
@@ -464,8 +540,8 @@ BWRAP_ARGS=(
   "${SSH_MOUNTS[@]}" \
   "${SSH_AGENT_MOUNTS[@]}" \
   --bind "$PROJECT_DIR" "$PROJECT_DIR" \
-  "${PROTECT_MOUNTS[@]}" \
   "${GIT_MOUNTS[@]}" \
+  "${PROTECT_MOUNTS[@]}" \
   "${SOCKET_MOUNTS[@]}" \
   --chdir "$PROJECT_DIR" \
   --setenv HOME "$HOME" \
@@ -474,9 +550,13 @@ BWRAP_ARGS=(
   --setenv AGENT_NET "$AGENT_NET" \
   --setenv AGENT_SSH "$AGENT_SSH" \
   --setenv SSH_AUTH_SOCK "$SSH_AUTH_SOCK_INSIDE" \
-  --setenv AGENT_ALLOW_HOSTS "$ALLOW_HOSTS"
+  --setenv AGENT_ALLOW_HOSTS "$ALLOW_HOSTS" \
   --setenv AGY_CLI_FORCE_FILE_TOKEN_STORAGE 1
 )
+
+if [[ "$GIT_ACROSS_FS" == "1" ]]; then
+  BWRAP_ARGS+=(--setenv GIT_DISCOVERY_ACROSS_FILESYSTEM 1)
+fi
 
 # bwrap options must precede the `--` separator (see below): anything appended
 # after it would become the sandboxed command's arguments instead.
@@ -538,7 +618,7 @@ BWRAP_ARGS+=(-- /bin/bash -euo pipefail -c '
       OPENCODE_SERVER=0
       for OPENCODE_ARG in "$@"; do case "$OPENCODE_ARG" in
         --standalone) OPENCODE_NEED=user ;;
-        --server) OPENCODE_NEED=user; OPENCODE_SERVER=1 ;;
+        --server|--server=*) OPENCODE_NEED=user; OPENCODE_SERVER=1 ;;
         --version|-V|--help|-h) OPENCODE_NEED=skip ;;
       esac; done
       if [[ "$OPENCODE_NEED" == "detect" ]]; then
@@ -568,14 +648,14 @@ if [[ "$DRY_RUN" == "1" ]]; then
   printf '\n'
   exit 0
 fi
-# Child, not exec, so the EXIT trap fires and the proxy, relay, and RUN_DIR
-# are always cleaned up. Signals forward so timeout(1) and Ctrl-C still
-# terminate the session promptly.
-bwrap "${BWRAP_ARGS[@]}" &
-BWRAP_PID=$!
-trap 'kill -TERM "$BWRAP_PID" 2>/dev/null' TERM INT
+# Foreground, not background: `&` would redirect the sandbox's stdin from
+# /dev/null and ignore SIGINT/SIGQUIT, breaking every interactive session.
+# Foreground keeps terminal semantics identical to the old exec form, while
+# the EXIT trap still cleans up afterwards. No INT trap: Ctrl-C reaches the
+# sandbox directly (same process group) for the agent to handle.
+[[ -z "$TERM_CAUGHT" ]] || exit 143
 rc=0
-wait "$BWRAP_PID" || rc=$?
-trap - TERM INT
+bwrap "${BWRAP_ARGS[@]}" || rc=$?
+trap - TERM
 exit "$rc"
 
