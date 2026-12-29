@@ -1,0 +1,39 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Full suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Install suite dependencies
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap socat curl
+      - name: Enable unprivileged user namespaces
+        # Same one-liner as bubblewrap's own CI; without it bwrap_works fails
+        # and the sandbox tiers silently skip.
+        run: |
+          echo "kernel.apparmor_restrict_unprivileged_userns = 0" | sudo tee /etc/sysctl.d/99-userns.conf >/dev/null
+          sudo sysctl --system >/dev/null
+      - name: Run suite
+        run: |
+          AGENT_LOG_FILE=$(mktemp) ./tests/run.sh 2>&1 | tee suite.log
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Assert no tier skipped
+        # run.sh prints file-level skips as `SKIP <file> ...` at column 0
+        # (test output is indented); any of those is a false green.
+        run: |
+          if grep -q '^SKIP ' suite.log; then
+            echo "a test tier skipped:"
+            grep '^SKIP ' suite.log
+            exit 1
+          fi
+          grep -q ', failed 0' suite.log
