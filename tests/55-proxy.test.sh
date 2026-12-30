@@ -736,7 +736,14 @@ req = ("GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: c
 s.sendall(req.encode())
 s.close()
 PY
-    sleep 0.5
+    # Poll for ALLOW (bounded), then settle: a trailing DENY would land
+    # microseconds later on broken code, so check absence after a beat.
+    local i
+    for i in $(seq 1 100); do
+        grep -q '"decision": "ALLOW"' audit.log 2>/dev/null && break
+        sleep 0.05
+    done
+    sleep 0.2
     assert_contains "$(cat audit.log)" '"decision": "ALLOW"' "completed upstream must allow"
     assert_not_contains "$(cat audit.log)" '"decision": "DENY"' "dead client must not append a deny"
 }

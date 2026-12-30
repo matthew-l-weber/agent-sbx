@@ -59,8 +59,10 @@ test_password_vars_never_pass_even_via_extra() {
 }
 
 test_dangerous_extra_env_names_are_refused() {
-    AGENT_EXTRA_ENV="LD_PRELOAD,HOSTALIASES" LD_PRELOAD=/tmp/evil.so HOSTALIASES=/tmp/evil dry_run bash
+    AGENT_EXTRA_ENV="LD_PRELOAD,HOSTALIASES,GLIBC_TUNABLES" LD_PRELOAD=/tmp/evil.so HOSTALIASES=/tmp/evil GLIBC_TUNABLES=glibc.malloc.check=3 dry_run bash
     assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: LD_PRELOAD"
+    assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: GLIBC_TUNABLES"
     assert_contains "$output" "--unsetenv LD_PRELOAD" "refused names must not cross"
     assert_contains "$output" "--unsetenv HOSTALIASES" "refused names must not cross"
+    assert_contains "$output" "--unsetenv GLIBC_TUNABLES" "refused names must not cross"
 }
