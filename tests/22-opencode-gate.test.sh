@@ -28,6 +28,24 @@ test_v2_injects_standalone() {
     assert_contains "$r" "GATE-ARGV:opencode --standalone --auto"
 }
 
+test_explicit_path_off_path_gets_standalone() {
+    local bin="$PWD/fakebin/opencode"
+    mkdir -p "$PWD/fakebin"
+    printf '#!/bin/sh\necho "opencode v2.5.1"\n' > "$bin"
+    chmod +x "$bin"
+    local r
+    r=$(run_case "ignored" 1 "$bin" --auto)
+    assert_contains "$r" "GATE-ARGV:$bin --standalone --auto"
+}
+
+test_explicit_path_missing_is_refused() {
+    local r
+    r=$(run_case "ignored" 0 "/nonexistent-dir/opencode" --auto)
+    assert_contains "$r" "st=1"
+    assert_contains "$r" "is not executable"
+    assert_not_contains "$r" "GATE-ARGV" "refused launch must not proceed"
+}
+
 test_v1_is_untouched() {
     local r
     r=$(run_case "opencode v1.9.0" 0 opencode)

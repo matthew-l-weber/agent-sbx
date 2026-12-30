@@ -740,3 +740,19 @@ PY
     assert_contains "$(cat audit.log)" '"decision": "ALLOW"' "completed upstream must allow"
     assert_not_contains "$(cat audit.log)" '"decision": "DENY"' "dead client must not append a deny"
 }
+
+test_forward_rejects_illegal_client_header() {
+    # [ours] Client headers that http.client refuses must be a 400 + DENY,
+    # not an EOF with no audit (the ValueError hole).
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nX-Bad: a\rb\r\nConnection: close\r\n\r\n' \
+        "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "400" "illegal header must be a 400"
+    assert_contains "$out" "invalid request header" "denial must name the reason"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_not_contains "$(cat audit.log)" '"decision": "ALLOW"' "rejected request must never allow"
+}
