@@ -76,7 +76,7 @@ Run it from the project directory you want the agent to work in
 | `AGENT_ALLOW_HOSTS` | built-in list | Replaces the allowlist entirely (empty keeps the default) |
 | `AGENT_EXTRA_HOSTS` | empty | Appended to the allowlist (one-offs; use an IP literal for LAN targets) |
 | `AGENT_ALLOW_PORTS` | `80,443` | CONNECT ports the proxy dials (`*` allows all) |
-| `AGENT_EXTRA_ENV` | empty | Extra host env names to pass into the sandbox |
+| `AGENT_EXTRA_ENV` | empty | Extra host env names to pass into the sandbox (loader vars refused) |
 | `AGENT_SECRETS_FILE` | `~/.config/agent-sbx/secrets.env` | Override per-host secrets file |
 | `AGENT_SSH` | `0` | `1` bind-mounts `~/.ssh` read-only (see SSH) |
 | `SSH_AUTH_SOCK` | unset | Live agent socket is forwarded automatically (see SSH) |
@@ -199,6 +199,47 @@ Current boundaries and possible future refinements (not blockers):
   requests and failed upstream connects) but records only the requested
   host (not the resolved IP) and has no per-session correlation ID, tunnel
   byte counts, or automatic rotation.
+- **Workspace path can shadow sandbox mounts:** the guard refuses only `/`,
+  `$HOME`, and ancestors of `$HOME` (compared against raw, non-canonical
+  `$HOME`). The project bind lands late, so launching from `/etc`, `/dev`,
+  `/run`, `/usr`, `/proc`, `/sys`, or `/tmp` overmounts the read-only copies
+  and masks with the host dirs read-write; subdirectories of `$HOME` such as
+  `~/.aws` or `~/agent-stack` (host audit log) are likewise bound rw.
+- **Git handling is single-repo; submodules refused, nested repos unpinned:**
+  launching inside a submodule trips the forged-worktree refusal; launching
+  from the parent does not pin `mod/.git`, so the pointer stays writable in
+  default read-only mode. Pre-existing nested repos are likewise unpinned,
+  and repo config (`core.hooksPath`, `include.path`, `config.worktree`) can
+  point outside the pinned `.git/hooks` and `.git/config`.
+- **Preflight conflates denial with dead proxy:** a denied CONNECT probe makes
+  curl report `000`, which the default preflight accepts — so an unreachable
+  proxy passes just like a correct denial. Conversely, allowlisting
+  `example.com` while reachable yields 200 and fails startup. Wildcard
+  detection compares the raw string, so `*.` (wildcard to the proxy) is not
+  one to preflight (fails closed).
+- **OpenCode `--standalone` gate bypasses:** the gate keys on basename
+  `opencode` and scans all args for help/version flags, so `opencode --
+  --help`, indirect invocation (`sh -c`, `env`, renamed wrappers), and
+  explicit paths off `PATH` all skip `--standalone`.
+- **SSH agent forwarding is all-or-nothing:** any live unix socket at
+  `SSH_AUTH_SOCK` is bound rw without verifying it speaks the agent
+  protocol, with no per-run opt-out; the raw protocol allows destructive ops
+  (`REMOVE_IDENTITY`, `LOCK`, ...). Note `ssh.github.com:443` already works
+  via the default subdomain rule, and `~/.ssh/config` is not forwarded.
+- **Existence-gated pins can be created, not just bypassed:** missing
+  project/state `opencode.json[c]` (and missing tooling files) are skipped,
+  so an agent can create one and the next launch pins — but still loads —
+  the attacker-authored config.
+- **State dirs allow host-only symlink planting:** the rw binds let the agent
+  plant symlinks to host paths absent inside (e.g. host `~/.ssh/id_rsa`),
+  which later host-side tools following them can read.
+- **Proxy aggregate limits:** body caps are per connection (64 maxed
+  connections exceed 1 GiB buffered) and `getaddrinfo` has no timeout.
+- **Kept env still crosses via inheritance:** loader control names are
+  refused in `AGENT_EXTRA_ENV`, but every other kept var still reaches
+  bwrap's own environment (only the child gets `--unsetenv`). Delivering
+  kept vars via bwrap `--setenv`/`--args` would close the class, at the
+  cost of printing secret values in `--dry-run` output.
 
 ## License
 
