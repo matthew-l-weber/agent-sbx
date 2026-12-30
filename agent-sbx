@@ -6,6 +6,7 @@ DRY_RUN=0
 NO_AGENT_STATE=0
 GIT_RW=0
 NO_GIT=0
+PIN_TOOLING=0
 print_help() {
   cat <<'EOF'
 Usage: agent-sbx [options] [--] <command> [args...]
@@ -15,6 +16,7 @@ Options:
   --no-agent-state    Run without agent state directories.
   --git-rw            Allow writes to .git (default: read-only).
   --no-git            Mount no git metadata at all.
+  --pin-tooling       Pin launcher/docs/tests read-only (default: off).
   -h, --help          Print this help and exit.
 
 Environment:
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --no-agent-state) NO_AGENT_STATE=1; shift ;;
     --git-rw) GIT_RW=1; shift ;;
     --no-git) NO_GIT=1; shift ;;
+    --pin-tooling) PIN_TOOLING=1; shift ;;
     -h|--help) print_help; exit 0 ;;
     --) shift; break ;;
     *) break ;;
@@ -42,7 +45,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: agent-sbx [--dry-run] [--no-agent-state] [--git-rw] [--no-git] [--] <opencode|agy|muse> [args...]" >&2
+  echo "Usage: agent-sbx [--dry-run] [--no-agent-state] [--git-rw] [--no-git] [--pin-tooling] [--] <opencode|agy|muse> [args...]" >&2
   exit 1
 fi
 
@@ -876,9 +879,10 @@ fi
 # Protect launcher/tooling from in-sandbox modification (supply-chain
 # persistence): the project bind is rw, but these control future runs.
 TOOLING_MOUNTS=()
-# Only in the launcher's own repo: elsewhere these are ordinary workspace
-# files the agent may legitimately edit.
-if [[ -f "$PROJECT_DIR/agent-sbx" ]]; then
+# Opt-in supply-chain protection, off by default: it would forbid legitimate
+# edits when developing the launcher itself. Scoped to the launcher's own
+# repo: elsewhere these are ordinary workspace files.
+if [[ "$PIN_TOOLING" == "1" && -f "$PROJECT_DIR/agent-sbx" ]]; then
   for _p in "$PROJECT_DIR/agent-sbx" "$PROJECT_DIR/AGENTS.md" "$PROJECT_DIR/README.md" "$PROJECT_DIR/tests"; do
     if [[ -e "$_p" ]]; then
       TOOLING_MOUNTS+=(--ro-bind "$_p" "$_p")
