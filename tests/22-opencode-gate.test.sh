@@ -101,9 +101,13 @@ test_other_agents_untouched() {
 }
 
 test_absolute_path_preserves_argv0() {
+    local bin="$PWD/absbin/opencode"
+    mkdir -p "$PWD/absbin"
+    printf '#!/bin/sh\necho "opencode v2.5.1"\n' > "$bin"
+    chmod +x "$bin"
     local r
-    r=$(run_case "opencode v2.5.1" 0 /home/u/.opencode/bin/opencode run)
-    assert_contains "$r" "GATE-ARGV:/home/u/.opencode/bin/opencode --standalone run"
+    r=$(run_case "ignored" 0 "$bin" run)
+    assert_contains "$r" "GATE-ARGV:$bin --standalone run"
 }
 
 test_version_formats() {
