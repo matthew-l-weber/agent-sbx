@@ -140,6 +140,16 @@ test_malformed_connect_returns_400_and_proxy_stays_up() {
     assert_contains "$out" "403 Forbidden" "proxy must still answer after bad requests"
 }
 
+test_malformed_request_line_is_audited() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(proxy_request $'GET /\r\n\r\n')"
+    assert_contains "$out" "400 Bad Request" "malformed request line must be rejected"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "malformed request line"'
+}
+
 test_allowed_http_request_is_forwarded_and_audited() {
     start_echo
     : >audit.log
@@ -201,7 +211,7 @@ test_explicit_name_never_resolves_to_loopback() {
     local out
     out="$(proxy_request $'CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n')"
     assert_contains "$out" "403 Forbidden" "explicit names must not reach loopback"
-    assert_contains "$out" "loopback/link-local" "denial must name the reason"
+    assert_contains "$out" "non-global" "denial must name the reason"
     assert_contains "$(cat audit.log)" '"decision": "DENY"'
 }
 
@@ -210,8 +220,12 @@ test_explicit_ip_dials_directly() {
     start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
     local out
     out="$(proxy_request $'CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n')"
-    assert_contains "$out" "502" "explicit IP must dial (refused here), not deny"
-    assert_contains "$(cat audit.log)" '"decision": "ALLOW"' "explicit IP dial is allowed"
+    assert_contains "$out" "502" "explicit IP must dial (refused here), not policy-deny"
+    # Only a successful dial is ALLOW; a failed upstream connect is audited
+    # as DENY with an upstream reason (distinct from a policy denial).
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "upstream connection failed"'
+    assert_not_contains "$(cat audit.log)" "host not allowlisted" "explicit IP must pass policy"
 }
 
 test_high_port_denied_by_default_connect() {
@@ -362,6 +376,8 @@ PY
 )"
     assert_contains "$out" "400" "oversized request line must be rejected"
     assert_contains "$out" "request line too large"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "request line too large"'
 }
 
 test_header_line_too_large_returns_400() {
@@ -384,6 +400,8 @@ PY
 )"
     assert_contains "$out" "400" "oversized header line must be rejected"
     assert_contains "$out" "request header line too large"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "request header line too large"'
 }
 
 test_too_many_headers_returns_400() {
@@ -407,6 +425,8 @@ PY
 )"
     assert_contains "$out" "400" "too many headers must be rejected"
     assert_contains "$out" "too many request headers"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "too many request headers"'
 }
 
 test_total_headers_too_large_returns_400() {
@@ -431,6 +451,8 @@ PY
 )"
     assert_contains "$out" "400" "oversized header block must be rejected"
     assert_contains "$out" "request headers too large"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_contains "$(cat audit.log)" '"reason": "request headers too large"'
 }
 
 test_chunk_header_line_too_large_returns_400() {
@@ -461,4 +483,57 @@ PY
 )"
     assert_contains "$out" "400" "oversized chunk header line must be rejected"
     assert_contains "$out" "chunk header line too large"
+}
+
+test_explicit_name_denies_non_global_resolved_ips() {
+    # [ours] SSRF guard: an allowlisted hostname must not resolve to
+    # loopback/private/ULA/CGNAT or IPv4-mapped loopback.
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    extract_proxy >"$PWD/proxy.py"
+    cat >"$PWD/check.py" <<'PY'
+import os, socket, ipaddress, sys
+# load proxy functions without starting the server
+src = open(sys.argv[1]).read()
+src = src.split('# Bind address is env-driven')[0]
+os.environ['ALLOW_HOSTS'] = 'googleapis.com,github.com'
+os.environ['ALLOW_PORTS'] = '80,443'
+ns = {}
+exec(compile(src, sys.argv[1], 'exec'), ns)
+decide = ns['decide']
+RouteDenied = ns['RouteDenied']
+
+real_gai = socket.getaddrinfo
+cases = [
+    ('mapped-loopback.googleapis.com', ('::ffff:127.0.0.1', 0, 0, 0), socket.AF_INET6),
+    ('private.googleapis.com', ('10.0.0.5', 0), socket.AF_INET),
+    ('ula.googleapis.com', ('fd00::1', 0, 0, 0), socket.AF_INET6),
+    ('cgnat.googleapis.com', ('100.64.0.1', 0), socket.AF_INET),
+    ('linklocal.googleapis.com', ('169.254.169.254', 0), socket.AF_INET),
+]
+for host, sockaddr, fam in cases:
+    def fake(hostname, port, *a, family=0, type=0, proto=0, flags=0, _sa=sockaddr, _fam=fam, _host=host):
+        if hostname == _host:
+            return [(_fam, socket.SOCK_STREAM, 6, '', _sa)]
+        return real_gai(hostname, port, family, type, proto, flags)
+    socket.getaddrinfo = fake
+    try:
+        kind, ips = decide(host)
+        print(f'BAD {host} allowed -> {ips}')
+    except RouteDenied as e:
+        print(f'DENY {host} {e.reason}')
+    except Exception as e:
+        print(f'ERR {host} {e}')
+socket.getaddrinfo = real_gai
+PY
+    set +e
+    output="$(timeout 30 python3 "$PWD/check.py" "$PWD/proxy.py" 2>&1)"
+    status=$?
+    set -e
+    assert_status 0 "$status" "$output"
+    assert_contains "$output" "DENY mapped-loopback.googleapis.com"
+    assert_contains "$output" "DENY private.googleapis.com"
+    assert_contains "$output" "DENY ula.googleapis.com"
+    assert_contains "$output" "DENY cgnat.googleapis.com"
+    assert_contains "$output" "DENY linklocal.googleapis.com"
+    assert_not_contains "$output" "BAD " "non-global resolved IP must not be allowed"
 }

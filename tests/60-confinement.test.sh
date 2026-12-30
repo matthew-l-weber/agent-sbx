@@ -50,6 +50,17 @@ test_system_directories_are_not_writable_inside() {
     assert_contains "$output" "readonly" "/etc must not be writable from inside"
 }
 
+test_sensitive_etc_files_are_masked() {
+    # [ours] /etc is still ro-bound for passwd/CA certs, but account hashes,
+    # sudoers, and host SSH keys must not be readable from inside.
+    in_sandbox 'echo "shadow=$(wc -c < /etc/shadow)"; echo "gshadow=$(wc -c < /etc/gshadow)"; echo "sudoers=$(wc -c < /etc/sudoers)"; echo "ssh=$(ls -A /etc/ssh)"; echo "passwd=$(head -1 /etc/passwd)"'
+    assert_contains "$output" "shadow=0"
+    assert_contains "$output" "gshadow=0"
+    assert_contains "$output" "sudoers=0"
+    assert_contains "$output" "ssh="
+    assert_contains "$output" "passwd=root:" "/etc/passwd must remain usable"
+}
+
 # --------------------------------------------------------------------------- #
 # What is visible
 # --------------------------------------------------------------------------- #
@@ -151,6 +162,31 @@ test_tracked_files_stay_editable() {
     make_repo
     in_sandbox 'echo more >> file.txt && echo edited'
     assert_contains "$output" "edited" "tracked files must remain editable"
+}
+
+test_tooling_files_are_read_only_inside_project() {
+    # [ours] The launcher/tests/docs are supply-chain surfaces; keep them
+    # read-only inside the sandbox even though the project bind is rw.
+    printf '#!/bin/sh\n' > agent-sbx
+    mkdir -p tests
+    printf '# docs\n' > AGENTS.md
+    printf '# readme\n' > README.md
+    in_sandbox 'for f in agent-sbx AGENTS.md README.md; do echo x >> "$f" 2>/dev/null && echo "WRITABLE:$f" || echo "readonly:$f"; done; touch tests/canary 2>/dev/null && echo "WRITABLE:tests" || echo "readonly:tests"'
+    assert_contains "$output" "readonly:agent-sbx"
+    assert_contains "$output" "readonly:AGENTS.md"
+    assert_contains "$output" "readonly:README.md"
+    assert_contains "$output" "readonly:tests"
+}
+
+test_missing_bwrap_fails_loudly() {
+    # [ours] Without bwrap there is no sandbox; say so instead of failing
+    # cryptically inside env -i.
+    command() { if [[ "${2:-}" == bwrap ]]; then return 1; fi; builtin command "$@"; }
+    export -f command
+    AGENT_NET=0 run_ai sh -c 'echo hi'
+    unset -f command
+    assert_status 1 "$status"
+    assert_contains "$output" "bwrap not found"
 }
 
 test_git_rw_makes_the_git_dir_writable_inside() {
@@ -443,6 +479,14 @@ test_env_allowlist_holds_live() {
     OPENAI_API_KEY=sk-live-test FROB_UNLISTED_XYZ=1 run_ai sh -c 'echo "key=${OPENAI_API_KEY:-absent} frob=${FROB_UNLISTED_XYZ:-absent}"'
     assert_contains "$output" "key=sk-live-test" "curated vars must cross"
     assert_contains "$output" "frob=absent" "unknown vars must not cross"
+}
+
+test_dropped_env_is_not_in_bwrap_proc_environ() {
+    # [ours] --unsetenv scrubs the child, but bwrap's own /proc/1/environ must
+    # not retain dropped host secrets either (regression: bwrap inherited them).
+    FROB_DROPPED_SECRET_XYZ=topsecret run_ai sh -c 'tr "\0" "\n" < /proc/1/environ | grep -F "FROB_DROPPED_SECRET_XYZ=" || echo absent'
+    assert_contains "$output" "absent" "dropped host var must not leak via bwrap /proc/1/environ"
+    assert_not_contains "$output" "topsecret" "dropped secret value leaked via bwrap /proc/1/environ"
 }
 
 test_state_changes_are_reported_at_exit() {

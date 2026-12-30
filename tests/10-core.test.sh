@@ -133,3 +133,13 @@ test_dry_run_does_not_execute_anything() {
     assert_status 0 "$status" "dry-run should exit cleanly"
     [[ ! -e canary ]] || fail "--dry-run must not run the agent"
 }
+
+test_tooling_pins_apply_only_in_launcher_repo() {
+    # [ours] The supply-chain pins must not make README/tests read-only in
+    # ordinary projects that merely share the filenames.
+    mkdir -p tests
+    printf '# readme\n' > README.md
+    dry_run bash
+    assert_not_contains "$output" "--ro-bind $PWD/README.md" "foreign README must stay writable"
+    assert_not_contains "$output" "--ro-bind $PWD/tests" "foreign tests dir must stay writable"
+}
