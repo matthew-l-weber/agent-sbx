@@ -21,7 +21,7 @@ Wrapper flags must precede the command; unknown flags and everything after
 `--` pass through to the agent verbatim. Flags: `--dry-run` prints the `bwrap`
 command instead of running it; `--no-agent-state` mounts no agent credentials
 (logged-out run); `--no-git` mounts no git metadata; `--git-rw` allows `.git` writes (commits, staging) that are
-read-only by default; `-h`/`--help` prints the full help. OpenCode 2 gets
+read-only by default; `--pin-tooling` pins the launcher/docs/tests read-only (off by default); `-h`/`--help` prints the full help. OpenCode 2 gets
 `--standalone` automatically so its tools cannot escape to a shared host
 server.
 
@@ -42,8 +42,9 @@ Run it from the project directory you want the agent to work in
   pointer file and existing `.git/hooks`, `opencode.json`, and
   `opencode.jsonc` files stay read-only even with `--git-rw`. User-authored
   `opencode.json[c]` inside state dirs and the launcher/docs/tests in the
-  project (when `agent-sbx` is a regular file at the project root) are pinned
-  read-only too, and any bound-state change prints at exit.
+  project are pinned read-only too with `--pin-tooling` (off by default;
+  only where `agent-sbx` lives at the project root), and any bound-state
+  change prints at exit.
 - **Env:** only a curated allowlist crosses (locale, `SHELL`/`PAGER`,
   provider API keys, agent config) plus `AGENT_EXTRA_ENV` names; dropped
   names print with the fix. `bwrap` itself starts with that same curated env
@@ -176,9 +177,8 @@ Current boundaries and possible future refinements (not blockers):
 - **`--no-git`:** opting out skips git metadata mounts *and* the `.git/hooks`
   / `.git/config` pins. With that flag, `.git` files inside the project are
   writable like the rest of the workspace.
-- **Tooling pins:** the launcher/docs/tests pins trigger on any project that
-  contains a regular file (`-f`: a file or a symlink to one)
-  named `agent-sbx`; an
+- **Tooling pins:** off by default (`--pin-tooling`); when on, they trigger
+  on any project containing a regular file named `agent-sbx`, so an
   unrelated project with that filename gets those paths pinned, while the
   launcher repo gets no pins if `agent-sbx` is absent at launch. Other
   supply-chain files such as `.github/workflows` are not pinned.
