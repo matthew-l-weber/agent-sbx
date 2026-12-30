@@ -33,27 +33,32 @@ Run it from the project directory you want the agent to work in
 - **Net:** `--unshare-all` leaves loopback as the only interface. A
   host-side Python proxy (allowlist + audit) is exposed inside at
   `127.0.0.1:8888` via a socket relay; `HTTP(S)_PROXY` point there.
-- **Files:** `/usr` and `/etc` read-only, fresh tmpfs `$HOME`/`/tmp`/`/run`,
+- **Files:** `/usr` and `/etc` read-only (`/etc/shadow`, `/etc/gshadow`,
+  `/etc/sudoers`, and `/etc/ssh` masked), fresh tmpfs `$HOME`/`/tmp`/`/run`,
   the project dir read-write, agent state dirs bind-mounted so auth and
   sessions persist. `.git` metadata is read-only by default (`--git-rw` allows
   commits, including from subdirectories and linked worktrees); a worktree's
   `.git` pointer file and existing `.git/hooks`, `opencode.json`, and
   `opencode.jsonc` files stay read-only even with `--git-rw`. User-authored
-  `opencode.json[c]` inside state dirs is pinned too, and any bound-state
-  change prints at exit.
+  `opencode.json[c]` inside state dirs and the launcher/docs/tests in the
+  project are pinned read-only too, and any bound-state change prints at exit.
 - **Env:** only a curated allowlist crosses (locale, `SHELL`/`PAGER`,
   provider API keys, agent config) plus `AGENT_EXTRA_ENV` names; dropped
-  names print with the fix. The wrapper pins `HOME`/`PATH`/`TMPDIR`/`AGENT_*`
-  and scrubs server passwords plus shell/git injection vectors regardless.
+  names print with the fix. `bwrap` itself starts with that same curated env
+  so dropped values do not linger in `/proc/1/environ`. The wrapper pins
+  `HOME`/`PATH`/`TMPDIR`/`AGENT_*` and scrubs server passwords plus
+  shell/git injection vectors regardless.
 - **Preflight:** every run probes `https://example.com` and requires proxy
   denial (`403`) or no route (`000`). `~/.ssh` must be absent — or hold
   only `known_hosts` under agent forwarding; `AGENT_SSH=1` opts into binding
   it — and the sandbox config dir must be absent.
-- **Audit:** every proxied request appends
+- **Audit:** every proxied request — including malformed 400s and failed
+  upstream connects — appends
   `{"ts","decision","method","host","port","path","reason"}` to
   `~/agent-stack/logs/egress.jsonl`, a host-owned trail outside the sandbox,
   so egress from every session is greppable in one place:
   `grep '"decision":"DENY"' ~/agent-stack/logs/egress.jsonl | tail`.
+  `ALLOW` is logged only once the upstream connection (or response) succeeds.
 - **Proxy limits:** request line and header lines are capped (8 KiB each),
   total headers 64 KiB / 100 headers max, and request/response bodies 10 MiB;
   oversize/malformed input is denied with a 4xx/5xx and an audit reason.
@@ -79,8 +84,8 @@ everything — debugging aid; the preflight switches to reachability mode.
 
 Ports default to `80,443` (`AGENT_ALLOW_PORTS`; `*` allows all — the SSH
 examples below need `22`). Dial policy: explicit IPs dial as listed;
-explicit names resolve but never to loopback/link-local; `*` additionally
-refuses private/non-global addresses. Denials name the fix.
+allowlisted names (including under `*`) resolve only to global addresses;
+`*` also refuses non-global IP literals. Denials name the fix.
 
 ## SSH from the sandbox
 
@@ -138,6 +143,26 @@ Malformed request targets are denied with `400` and logged as `DENY`.
 - Stale `proxy.py`/`socat` processes after killed sessions: the `EXIT` trap
   normally reaps them; leftovers can be found via `ps -ef | grep agent-sbx`
   and killed by PID.
+
+## Open items
+
+Current boundaries and possible future refinements (not blockers):
+
+- **Agent state writes:** state dirs are mounted read-write so auth and
+  sessions persist. Only `opencode.json`/`opencode.jsonc` are pinned
+  read-only there; other files under those dirs (plugins, commands, MCP
+  config) are writable inside and can affect later host-side launches.
+  `--no-agent-state` avoids mounting them at all.
+- **`--no-git`:** opting out skips git metadata mounts *and* the `.git/hooks`
+  / `.git/config` pins. With that flag, `.git` files inside the project are
+  writable like the rest of the workspace.
+- **`/etc` surface:** `/etc` is read-only with `shadow`, `gshadow`, `sudoers`,
+  and `ssh` masked; other host files such as `hosts`, `resolv.conf`, and
+  `machine-id` remain visible. A curated minimal `/etc` would narrow this
+  further at the cost of distro-specific file lists.
+- **Audit detail:** the JSONL trail records decisions (including malformed
+  requests and failed upstream connects) but has no per-session correlation
+  ID or tunnel byte counts, and is not rotated automatically.
 
 ## License
 
