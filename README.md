@@ -129,8 +129,10 @@ host|Header-Name|value
 
 Host matching is exact and case-insensitive. The header replaces any existing
 header of the same name on forwarded non-CONNECT requests for that host;
-values are never written to the audit log. Keep the file private (mode 0600);
-it sits outside the sandbox with the rest of the wrapper config.
+values are never written to the audit log. Values are whitespace-trimmed
+on load, so secrets must not rely on leading or trailing spaces. Keep the
+file private (mode 0600); it sits outside the sandbox with the rest of the
+wrapper config.
 
 ## Proxy notes
 
@@ -247,6 +249,10 @@ Current boundaries and possible future refinements (not blockers):
 - **Cleanup can leak on some exit paths:** one observed run wrote its
   after-state snapshot but left its proxy and run directory behind;
   mechanism unknown (seen once, not reproduced).
+- **Worktree acknowledgment trusts target-controlled files:** the
+  forged-pointer check accepts any `$GIT_COMMON_DIR/worktrees/*/gitdir`
+  entry naming this worktree, which the target's controller can plant.
+  Verifying against `git worktree list` plumbing would be stronger.
 
 ## License
 
