@@ -485,6 +485,78 @@ PY
     assert_contains "$out" "chunk header line too large"
 }
 
+test_negative_chunk_size_returns_400() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local out
+    out="$(python3 - "$PROXY_PORT" "$ECHO_PORT" <<'PY'
+import socket, sys
+port, echo_port = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+req = (
+    b"POST http://127.0.0.1:" + str(echo_port).encode() + b"/ HTTP/1.1\r\n"
+    b"Host: 127.0.0.1:" + str(echo_port).encode() + b"\r\n"
+    b"Transfer-Encoding: chunked\r\n"
+    b"Connection: close\r\n\r\n"
+    b"-1\r\nA\r\n0\r\n\r\n"
+)
+s.sendall(req)
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+PY
+)"
+    assert_contains "$out" "400" "negative chunk size must be rejected"
+    assert_contains "$out" "invalid chunk size" "denial must name the bad chunk"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+}
+
+test_negative_content_length_returns_400() {
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local out
+    printf -v out 'POST http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nContent-Length: -1\r\nConnection: close\r\n\r\n' \
+        "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$out")"
+    assert_contains "$out" "400" "negative Content-Length must be rejected"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+}
+
+test_connection_cap_returns_503() {
+    : >audit.log
+    start_proxy "" "" "$PWD/audit.log"
+    local out
+    out="$(timeout 10 python3 - "$PROXY_PORT" <<'PY'
+import select, socket, sys
+port = int(sys.argv[1])
+socks = []
+try:
+    for _ in range(70):
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        socks.append(s)
+    ready, _, _ = select.select(socks, [], [], 3)
+    got = b""
+    for s in ready:
+        data = s.recv(4096)
+        if b"503" in data:
+            got = data
+            break
+    sys.stdout.write(got.decode("latin1", "replace"))
+finally:
+    for s in socks:
+        s.close()
+PY
+)"
+    assert_contains "$out" "503" "connection cap must reject excess connections"
+    assert_contains "$(cat audit.log)" '"reason": "connection limit"'
+}
+
 test_explicit_name_denies_non_global_resolved_ips() {
     # [ours] SSRF guard: an allowlisted hostname must not resolve to
     # loopback/private/ULA/CGNAT or IPv4-mapped loopback.
@@ -536,4 +608,37 @@ PY
     assert_contains "$output" "DENY cgnat.googleapis.com"
     assert_contains "$output" "DENY linklocal.googleapis.com"
     assert_not_contains "$output" "BAD " "non-global resolved IP must not be allowed"
+}
+
+test_nul_in_hostname_is_rejected() {
+    # [ours] Embedded NUL would suffix-match the allowlist while getaddrinfo
+    # truncates at the NUL (red-team bypass); reject control characters.
+    : >audit.log
+    start_proxy "github.com" "" "$PWD/audit.log"
+    local out
+    out="$(python3 - "$PROXY_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+for target in (b"CONNECT 1.1.1.1\x00.github.com:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+               b"GET http://1.1.1.1\x00.github.com/ HTTP/1.1\r\nHost: x\r\n\r\n"):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(target)
+    s.shutdown(socket.SHUT_WR)
+    chunks = []
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        chunks.append(d)
+    sys.stdout.write(b"".join(chunks).decode("latin1", "replace"))
+    sys.stdout.write("\n---\n")
+PY
+)"
+    local connect_out="${out%%---*}"
+    local forward_out="${out#*---}"
+    assert_contains "$connect_out" "403" "NUL CONNECT must be denied"
+    assert_contains "$connect_out" "invalid host" "denial must name the reason"
+    assert_contains "$forward_out" "403" "NUL forward must be denied"
+    assert_contains "$forward_out" "invalid host" "denial must name the reason"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_not_contains "$(cat audit.log)" '"decision": "ALLOW"' "NUL hostname must never allow"
 }

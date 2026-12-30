@@ -135,6 +135,15 @@ test_dev_null_is_usable() {
     assert_contains "$output" "usable" "/dev/null must work inside"
 }
 
+test_dev_console_is_masked() {
+    # [ours] --dev exposes the host's /dev/console (the outer pty); mask it
+    # with an empty read-only file so commands cannot touch the host terminal.
+    in_sandbox 'if [[ -c /dev/console ]]; then echo char-device; else echo not-char; fi; echo x > /dev/console 2>/dev/null && echo WRITABLE || echo readonly; echo "read=$(cat /dev/console 2>/dev/null | wc -c)"'
+    assert_contains "$output" "not-char" "host console must not be a character device inside"
+    assert_contains "$output" "readonly" "masked console must not be writable"
+    assert_contains "$output" "read=0" "masked console must read as empty"
+}
+
 test_usrmerge_paths_resolve() {
     in_sandbox 'test -x /bin/sh && echo resolved'
     assert_contains "$output" "resolved" "/bin/sh must resolve inside"

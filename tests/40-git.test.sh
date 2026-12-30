@@ -208,6 +208,8 @@ test_poisoned_git_env_does_not_redirect_discovery() {
     # [ours] Resolver calls sanitize the environment: attacker-set pointers
     # must not choose which git dir gets mounted.
     make_repo
+    mkdir victim && (cd victim && make_repo)
+    local victim="$PWD/victim"
     GIT_DIR=/nonexistent/evil.git \
     GIT_CONFIG_GLOBAL=/nonexistent/evil.conf \
     GIT_CONFIG_SYSTEM=/nonexistent/evil.conf \
@@ -219,9 +221,22 @@ test_poisoned_git_env_does_not_redirect_discovery() {
     GIT_ASKPASS=/tmp/evil \
     GIT_PROXY_COMMAND=/tmp/evil \
     GIT_EXTERNAL_DIFF=/tmp/evil \
+    GIT_COMMON_DIR="$victim/.git" \
     dry_run bash
     assert_contains "$output" "--ro-bind $PWD/.git $PWD/.git" \
         "poisoned vars must not redirect discovery"
     assert_not_contains "$output" "/nonexistent/evil" \
         "poisoned paths must not appear in mounts"
+    assert_not_contains "$output" "$victim/.git" "victim metadata must not be mounted"
+}
+
+test_git_ceiling_does_not_hide_repo_from_subdir() {
+    # [ours] GIT_CEILING_DIRECTORIES would make subdir discovery fail open
+    # (no mounts, writable .git); the resolver scrubs it.
+    make_repo
+    local root="$PWD"
+    mkdir -p sub/deep && cd sub/deep
+    GIT_CEILING_DIRECTORIES="$root" dry_run bash
+    assert_contains "$output" "--ro-bind $root/.git $root/.git" \
+        "ceiling must not hide the repo"
 }

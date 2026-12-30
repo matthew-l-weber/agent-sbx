@@ -33,7 +33,7 @@ test_password_vars_are_unset_for_every_command() {
 
 test_dangerous_host_vars_are_scrubbed() {
     dry_run bash
-    for v in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT BASH_ENV ENV PROMPT_COMMAND CDPATH SHELLOPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH IFS; do
+    for v in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT BASH_ENV ENV PROMPT_COMMAND CDPATH SHELLOPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH IFS; do
         assert_contains "$output" "--unsetenv $v" "must scrub $v"
     done
 }

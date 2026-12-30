@@ -48,7 +48,8 @@ VERBOSE=1 ./tests/run.sh       # print each test name as it runs
 Point the audit log at a scratch file so suite runs do not append to the
 shared log: `AGENT_LOG_FILE=$(mktemp) ./tests/run.sh`. Set
 `TEST_LAN_SSH_HOST` to exercise the LAN SSH test on hosts that have one
-(a `user@host` form is accepted).
+(a `user@host` form is accepted; for a LAN target use an IP literal or a
+globally-resolving hostname, since private-resolving names are denied).
 
 ## CI reference environment
 
