@@ -25,7 +25,7 @@ Environment:
   AGENT_ALLOW_HOSTS   Replace the default egress allowlist.
   AGENT_EXTRA_HOSTS   Append to the default egress allowlist.
   AGENT_ALLOW_PORTS   Allowed CONNECT ports (default 80,443; * for all).
-  AGENT_EXTRA_ENV     Extra host env names to pass through (comma-list).
+  AGENT_EXTRA_ENV     Extra host env names to pass through (comma-list; loader vars refused).
   AGENT_LOG_FILE      Redirect the JSONL audit log.
   AGENT_SECRETS_FILE  Override the per-host secrets file.
   SSH_AUTH_SOCK       Live agent socket to forward into the sandbox.
@@ -587,6 +587,7 @@ class Handler(socketserver.StreamRequestHandler):
             if k.lower() not in (
                 "proxy-connection", "connection", "host",
                 "content-length", "transfer-encoding",
+                "proxy-authorization",
             )
         }
         if host in INJECT:
@@ -607,28 +608,36 @@ class Handler(socketserver.StreamRequestHandler):
             conn.request(method, req_path, body=body, headers=out_headers)
             resp = conn.getresponse()
             payload = resp.read(MAX_BODY_SIZE + 1)
-            if len(payload) > MAX_BODY_SIZE:
-                log_event("DENY", method, host, port, clean_path, reason="response exceeds limit")
-                _error(self.wfile, 502, "upstream response exceeds 10 MiB limit")
-                return
-            log_event("ALLOW", method, host, port, clean_path)
-            self.wfile.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("latin1"))
-            for rk, rv in resp.getheaders():
-                if rk.lower() in ("transfer-encoding", "connection", "content-length"):
-                    continue
-                self.wfile.write(f"{rk}: {rv}\r\n".encode("latin1"))
-            self.wfile.write(f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("latin1"))
-            self.wfile.write(payload)
         except RouteDenied as exc:
             log_event("DENY", method, host, port, clean_path, reason=exc.reason)
             _error(self.wfile, 403, f"{exc.reason} ({exc.hint})")
             return
+        except http.client.HTTPException as exc:
+            log_event("DENY", method, host, port, clean_path, reason=f"upstream protocol error: {exc}")
+            _error(self.wfile, 502, f"upstream protocol error: {exc}")
+            return
         except OSError:
             log_event("DENY", method, host, port, clean_path, reason="upstream connection failed")
             _error(self.wfile, 502, "upstream connection failed")
+            return
         finally:
             _DIAL.pinned = None
             conn.close()
+        # Past this point the upstream exchange is complete: size-check and
+        # relay run outside the try so a dead client cannot append a
+        # contradictory DENY after the ALLOW.
+        if len(payload) > MAX_BODY_SIZE:
+            log_event("DENY", method, host, port, clean_path, reason="response exceeds limit")
+            _error(self.wfile, 502, "upstream response exceeds 10 MiB limit")
+            return
+        log_event("ALLOW", method, host, port, clean_path)
+        self.wfile.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("latin1"))
+        for rk, rv in resp.getheaders():
+            if rk.lower() in ("transfer-encoding", "connection", "content-length", "proxy-authenticate"):
+                continue
+            self.wfile.write(f"{rk}: {rv}\r\n".encode("latin1"))
+        self.wfile.write(f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("latin1"))
+        self.wfile.write(payload)
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -903,7 +912,10 @@ ETC_MOUNTS=()
 if [[ -d /etc/ssh ]]; then
   ETC_MOUNTS+=("--tmpfs" /etc/ssh)
 fi
-for _f in /etc/shadow /etc/gshadow /etc/sudoers; do
+if [[ -d /etc/sudoers.d ]]; then
+  ETC_MOUNTS+=(--tmpfs /etc/sudoers.d)
+fi
+for _f in /etc/shadow /etc/gshadow /etc/sudoers /etc/shadow- /etc/gshadow-; do
   if [[ -e "$_f" ]]; then
     ETC_MOUNTS+=(--ro-bind "$MASK_FILE" "$_f")
   fi
@@ -929,10 +941,12 @@ AGENT_EXTRA_ENV_NORM=""
 if [[ -n "${AGENT_EXTRA_ENV:-}" ]]; then
   IFS=',' read -ra _extra_names <<< "$AGENT_EXTRA_ENV"
   for _e in "${_extra_names[@]}"; do
-    if [[ "$_e" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-      AGENT_EXTRA_ENV_NORM+=",${_e}"
-    else
+    if [[ ! "$_e" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       echo "agent-sbx: warning: ignoring invalid AGENT_EXTRA_ENV name: ${_e}" >&2
+    elif [[ "$_e" == LD_* || "$_e" == HOSTALIASES || "$_e" == LOCPATH || "$_e" == GCONV_PATH ]]; then
+      echo "agent-sbx: warning: ignoring dangerous AGENT_EXTRA_ENV name: ${_e} (dynamic-loader control)" >&2
+    else
+      AGENT_EXTRA_ENV_NORM+=",${_e}"
     fi
   done
 fi
