@@ -947,7 +947,8 @@ if [[ -n "${AGENT_EXTRA_ENV:-}" ]]; then
   for _e in "${_extra_names[@]}"; do
     if [[ ! "$_e" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       echo "agent-sbx: warning: ignoring invalid AGENT_EXTRA_ENV name: ${_e}" >&2
-    elif [[ "$_e" == LD_* || "$_e" == HOSTALIASES || "$_e" == LOCPATH || "$_e" == GCONV_PATH ]]; then
+    elif [[ "$_e" == LD_* || "$_e" == HOSTALIASES || "$_e" == LOCPATH || \
+        "$_e" == GCONV_PATH || "$_e" == GLIBC_TUNABLES ]]; then
       echo "agent-sbx: warning: ignoring dangerous AGENT_EXTRA_ENV name: ${_e} (dynamic-loader control)" >&2
     else
       AGENT_EXTRA_ENV_NORM+=",${_e}"
