@@ -34,7 +34,8 @@ Run it from the project directory you want the agent to work in
   host-side Python proxy (allowlist + audit) is exposed inside at
   `127.0.0.1:8888` via a socket relay; `HTTP(S)_PROXY` point there.
 - **Files:** `/usr` and `/etc` read-only (`/etc/shadow`, `/etc/gshadow`,
-  `/etc/sudoers`, and `/etc/ssh` masked when present), fresh tmpfs
+  `/etc/sudoers`, `/etc/ssh`, and the `shadow-`/`gshadow-`/`sudoers.d`
+  peers masked when present), fresh tmpfs
   `$HOME`/`/tmp`/`/run` with `/dev/console` masked, the project dir
   read-write, agent state dirs bind-mounted so auth and sessions persist.
   `.git` metadata is read-only by default (`--git-rw` allows commits,
@@ -46,7 +47,8 @@ Run it from the project directory you want the agent to work in
   only where `agent-sbx` lives at the project root), and any bound-state
   change prints at exit.
 - **Env:** only a curated allowlist crosses (locale, `SHELL`/`PAGER`,
-  provider API keys, agent config) plus `AGENT_EXTRA_ENV` names; dropped
+  provider API keys, agent config) plus `AGENT_EXTRA_ENV` names (loader
+  control vars refused); dropped
   names print with the fix. `bwrap` itself starts with that same curated env
   so dropped values do not linger in `/proc/1/environ`. The wrapper pins
   `HOME`/`PATH`/`TMPDIR`/`AGENT_*` and scrubs server passwords plus
@@ -135,7 +137,9 @@ it sits outside the sandbox with the rest of the wrapper config.
 
 Non-CONNECT requests are forwarded (never upgraded); header injection from
 the secrets file applies to that path only — CONNECT tunnels are opaque.
-Malformed request targets are denied with `400` and logged as `DENY`.
+Malformed request targets and header values are denied with `400` and
+logged as `DENY`. `Proxy-Authorization` is stripped on forward;
+`Proxy-Authenticate` is stripped from responses.
 
 ## Troubleshooting
 
@@ -187,7 +191,8 @@ Current boundaries and possible future refinements (not blockers):
   processes can still reach it through `/proc/<pid>/fd` (for example PID 1's
   stdio). Isolating this needs more than a device mask.
 - **`/etc` surface:** `/etc` is read-only with existing `shadow`, `gshadow`,
-  `sudoers`, and `ssh` paths masked (masks are omitted when absent); other
+  `sudoers`, `ssh`, and the `shadow-`/`gshadow-`/`sudoers.d` peers masked
+  (masks are omitted when absent); other
   host files such as `hosts`, `resolv.conf`, `machine-id`, and any nonstandard
   key locations remain visible. A curated minimal `/etc` would narrow this
   further at the cost of distro-specific file lists.
@@ -219,8 +224,8 @@ Current boundaries and possible future refinements (not blockers):
   one to preflight (fails closed).
 - **OpenCode `--standalone` gate bypasses:** the gate keys on basename
   `opencode` and scans all args for help/version flags, so `opencode --
-  --help`, indirect invocation (`sh -c`, `env`, renamed wrappers), and
-  explicit paths off `PATH` all skip `--standalone`.
+  --help` and indirect invocation (`sh -c`, `env`, renamed wrappers)
+  skip `--standalone`.
 - **SSH agent forwarding is all-or-nothing:** any live unix socket at
   `SSH_AUTH_SOCK` is bound rw without verifying it speaks the agent
   protocol, with no per-run opt-out; the raw protocol allows destructive ops
