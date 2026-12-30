@@ -642,3 +642,101 @@ PY
     assert_contains "$(cat audit.log)" '"decision": "DENY"'
     assert_not_contains "$(cat audit.log)" '"decision": "ALLOW"' "NUL hostname must never allow"
 }
+
+# Serve one fixed byte string per connection (upstreams that stock
+# http.server cannot impersonate); sets RAW_PORT.
+start_raw_server() {
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    RAW_DIR="$PWD/raw"
+    mkdir -p "$RAW_DIR"
+    cp "$1" "$RAW_DIR/response.bin"
+    python3 - "$RAW_DIR" <<'PY' &
+import socket, sys
+d = sys.argv[1]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(5)
+open(d + "/port", "w").write(str(srv.getsockname()[1]))
+payload = open(d + "/response.bin", "rb").read()
+while True:
+    conn, _ = srv.accept()
+    try:
+        conn.recv(65536)
+        conn.sendall(payload)
+    finally:
+        conn.close()
+PY
+    BG_PIDS+=("$!")
+    trap cleanup_bg EXIT
+    local i
+    for i in $(seq 1 100); do
+        [[ -s "$RAW_DIR/port" ]] && break
+        sleep 0.05
+    done
+    [[ -s "$RAW_DIR/port" ]] || { fail "raw server did not start"; return 1; }
+    RAW_PORT="$(cat "$RAW_DIR/port")"
+}
+
+test_forward_upstream_protocol_error_is_audited() {
+    # [ours] Upstream garbage must be a 502 + DENY, not an EOF with no audit.
+    printf 'THIS IS NOT HTTP\r\n\r\n' >garbage.bin
+    start_raw_server garbage.bin
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n' \
+        "$RAW_PORT" "$RAW_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "502" "protocol error must be a 502"
+    assert_contains "$out" "upstream protocol error" "denial must name the reason"
+    assert_contains "$(cat audit.log)" '"decision": "DENY"'
+    assert_not_contains "$(cat audit.log)" '"decision": "ALLOW"' "failed upstream must never allow"
+}
+
+test_forward_strips_proxy_authorization() {
+    # [ours] Hop-by-hop credentials must not leak upstream.
+    start_echo
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nProxy-Authorization: sekret\r\nConnection: close\r\n\r\n' \
+        "$ECHO_PORT" "$ECHO_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "200 OK"
+    assert_not_contains "$out" "sekret" "proxy credentials must not leak upstream"
+}
+
+test_forward_strips_proxy_authenticate() {
+    # [ours] Upstream proxy challenges must not leak downstream.
+    printf 'HTTP/1.1 200 OK\r\nProxy-Authenticate: NTLM\r\nContent-Length: 7\r\nConnection: close\r\n\r\nOKBODY1' >auth.bin
+    start_raw_server auth.bin
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    local req out
+    printf -v req 'GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n' \
+        "$RAW_PORT" "$RAW_PORT"
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "200 OK"
+    assert_contains "$out" "OKBODY1" "body must still relay"
+    assert_not_contains "$out" "NTLM" "proxy challenge must not leak downstream"
+}
+
+test_forward_client_disconnect_leaves_single_allow() {
+    # [ours] Relay failures must not append a contradictory DENY after ALLOW.
+    { printf 'HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n'; head -c 2000000 /dev/zero; } >bigresp.bin
+    start_raw_server bigresp.bin
+    : >audit.log
+    start_proxy "127.0.0.1" "" "$PWD/audit.log" "*"
+    PROXY_PORT="$PROXY_PORT" RAW_PORT="$RAW_PORT" python3 - <<'PY'
+import os, socket
+s = socket.create_connection(("127.0.0.1", int(os.environ["PROXY_PORT"])))
+req = ("GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n"
+       % (os.environ["RAW_PORT"], os.environ["RAW_PORT"]))
+s.sendall(req.encode())
+s.close()
+PY
+    sleep 0.5
+    assert_contains "$(cat audit.log)" '"decision": "ALLOW"' "completed upstream must allow"
+    assert_not_contains "$(cat audit.log)" '"decision": "DENY"' "dead client must not append a deny"
+}

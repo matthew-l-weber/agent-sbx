@@ -53,12 +53,17 @@ test_system_directories_are_not_writable_inside() {
 test_sensitive_etc_files_are_masked() {
     # [ours] /etc is still ro-bound for passwd/CA certs, but account hashes,
     # sudoers, and host SSH keys must not be readable from inside.
+    # Backup/peer paths are covered too when the host has them.
     in_sandbox 'echo "shadow=$(wc -c < /etc/shadow)"; echo "gshadow=$(wc -c < /etc/gshadow)"; echo "sudoers=$(wc -c < /etc/sudoers)"; echo "ssh=$(ls -A /etc/ssh)"; echo "passwd=$(head -1 /etc/passwd)"'
     assert_contains "$output" "shadow=0"
     assert_contains "$output" "gshadow=0"
     assert_contains "$output" "sudoers=0"
     assert_contains "$output" "ssh="
     assert_contains "$output" "passwd=root:" "/etc/passwd must remain usable"
+    in_sandbox 'for f in shadow- gshadow-; do echo "$f=$(stat -c %s /etc/$f 2>/dev/null || echo absent)"; done; echo "sudoersd=$(ls -A /etc/sudoers.d 2>/dev/null || echo absent)"'
+    echo "$output" | grep -qE "^shadow-=(0|absent)$" || fail "shadow- must be masked or absent"
+    echo "$output" | grep -qE "^gshadow-=(0|absent)$" || fail "gshadow- must be masked or absent"
+    echo "$output" | grep -qE "^sudoersd=(|absent)$" || fail "sudoers.d must be masked or absent"
 }
 
 # --------------------------------------------------------------------------- #

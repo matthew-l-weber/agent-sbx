@@ -57,3 +57,10 @@ test_password_vars_never_pass_even_via_extra() {
     AGENT_EXTRA_ENV="OPENCODE_PASSWORD" OPENCODE_PASSWORD=hunter2 dry_run bash
     assert_contains "$output" "--unsetenv OPENCODE_PASSWORD" "passwords never pass"
 }
+
+test_dangerous_extra_env_names_are_refused() {
+    AGENT_EXTRA_ENV="LD_PRELOAD,HOSTALIASES" LD_PRELOAD=/tmp/evil.so HOSTALIASES=/tmp/evil dry_run bash
+    assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: LD_PRELOAD"
+    assert_contains "$output" "--unsetenv LD_PRELOAD" "refused names must not cross"
+    assert_contains "$output" "--unsetenv HOSTALIASES" "refused names must not cross"
+}
