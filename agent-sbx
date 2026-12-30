@@ -238,8 +238,12 @@ def match_kind(host):
     return None
 
 
-def _is_never_routable(ip):
-    return ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+def _is_public(ip):
+    # Judge IPv4-mapped IPv6 by the embedded address, so mapped forms do not
+    # depend on version-specific is_global semantics.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
 
 
 def decide(host):
@@ -251,21 +255,22 @@ def decide(host):
     if kind is None:
         raise RouteDenied("host not allowlisted", "AGENT_ALLOW_HOSTS / AGENT_EXTRA_HOSTS")
     if _is_ip_literal(host):
-        if kind == "wildcard" and not ipaddress.ip_address(host).is_global:
+        if kind == "wildcard" and not _is_public(ipaddress.ip_address(host)):
             raise RouteDenied(f"non-global IP {host} via wildcard",
                               "list the IP explicitly to allow it")
+        # Explicit literal IPs are dialed as-is (escape hatch for LAN/loopback).
         return kind, [host]
     infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     ips = list(dict.fromkeys(sa[0] for _, _, _, _, sa in infos))
     if kind == "wildcard":
-        ips = [i for i in ips if ipaddress.ip_address(i).is_global]
+        ips = [i for i in ips if _is_public(ipaddress.ip_address(i))]
         if not ips:
             raise RouteDenied(f"{host} resolves only to non-global IPs",
-                              "list the host explicitly, or the IP to allow it")
+                              "list the IP to allow it")
     else:
-        ips = [i for i in ips if not _is_never_routable(ipaddress.ip_address(i))]
+        ips = [i for i in ips if _is_public(ipaddress.ip_address(i))]
         if not ips:
-            raise RouteDenied(f"{host} resolves only to loopback/link-local IPs",
+            raise RouteDenied(f"{host} resolves only to non-global IPs",
                               "list the IP (not the name) to allow it")
     return kind, ips
 
@@ -379,6 +384,7 @@ class Handler(socketserver.StreamRequestHandler):
         if not line:
             return
         if len(line) > MAX_REQUEST_LINE or not line.endswith(b"\n"):
+            log_event("DENY", "-", "", 0, reason="request line too large")
             _error(self.wfile, 400, "request line too large")
             return
         line = line.decode("latin1", "replace").strip()
@@ -386,6 +392,8 @@ class Handler(socketserver.StreamRequestHandler):
             return
         parts = line.split()
         if len(parts) < 3:
+            log_event("DENY", parts[0] if parts else "-", "", 0,
+                      reason="malformed request line")
             _error(self.wfile, 400, "malformed request line")
             return
         method, target, _ = parts[0], parts[1], parts[2]
@@ -399,9 +407,11 @@ class Handler(socketserver.StreamRequestHandler):
                 break
             header_bytes += len(hline)
             if len(hline) > MAX_HEADER_LINE or not hline.endswith(b"\n"):
+                log_event("DENY", method, "", 0, reason="request header line too large")
                 _error(self.wfile, 400, "request header line too large")
                 return
             if header_bytes > MAX_HEADER_BYTES:
+                log_event("DENY", method, "", 0, reason="request headers too large")
                 _error(self.wfile, 400, "request headers too large")
                 return
             hline = hline.decode("latin1", "replace")
@@ -409,6 +419,7 @@ class Handler(socketserver.StreamRequestHandler):
                 break
             header_count += 1
             if header_count > MAX_HEADERS:
+                log_event("DENY", method, "", 0, reason="too many request headers")
                 _error(self.wfile, 400, "too many request headers")
                 return
             if ":" in hline:
@@ -434,9 +445,9 @@ class Handler(socketserver.StreamRequestHandler):
                 _error(self.wfile, 403, f"{exc.reason} ({exc.hint})")
                 return
             except OSError:
+                log_event("DENY", method, host, port, reason="could not resolve upstream host")
                 _error(self.wfile, 502, "could not resolve upstream host")
                 return
-            log_event("ALLOW", method, host, port)
             _DIAL.pinned = ips
             try:
                 upstream = socket.create_connection((host, port), timeout=10)
@@ -445,10 +456,12 @@ class Handler(socketserver.StreamRequestHandler):
                 _error(self.wfile, 403, f"{exc.reason} ({exc.hint})")
                 return
             except (OSError, OverflowError):
+                log_event("DENY", method, host, port, reason="upstream connection failed")
                 _error(self.wfile, 502, "upstream connection failed")
                 return
             finally:
                 _DIAL.pinned = None
+            log_event("ALLOW", method, host, port)
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.wfile.flush()
             conns = [self.connection, upstream]
@@ -507,10 +520,10 @@ class Handler(socketserver.StreamRequestHandler):
             _error(self.wfile, 403, f"{exc.reason} ({exc.hint})")
             return
         except OSError:
+            log_event("DENY", method, host, port, clean_path,
+                      reason="could not resolve upstream host")
             _error(self.wfile, 502, "could not resolve upstream host")
             return
-
-        log_event("ALLOW", method, host, port, clean_path)
 
         # Read the request body before forwarding (handle chunked uploads too).
         transfer_encoding = get_header(headers, "Transfer-Encoding").lower()
@@ -560,6 +573,7 @@ class Handler(socketserver.StreamRequestHandler):
                 log_event("DENY", method, host, port, clean_path, reason="response exceeds limit")
                 _error(self.wfile, 502, "upstream response exceeds 10 MiB limit")
                 return
+            log_event("ALLOW", method, host, port, clean_path)
             self.wfile.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("latin1"))
             for rk, rv in resp.getheaders():
                 if rk.lower() in ("transfer-encoding", "connection", "content-length"):
@@ -572,6 +586,7 @@ class Handler(socketserver.StreamRequestHandler):
             _error(self.wfile, 403, f"{exc.reason} ({exc.hint})")
             return
         except OSError:
+            log_event("DENY", method, host, port, clean_path, reason="upstream connection failed")
             _error(self.wfile, 502, "upstream connection failed")
         finally:
             _DIAL.pinned = None
@@ -791,6 +806,36 @@ if [[ -n "$GIT_COMMON_DIR" && -f "$GIT_COMMON_DIR/config" ]]; then
   fi
 fi
 
+# Protect launcher/tooling from in-sandbox modification (supply-chain
+# persistence): the project bind is rw, but these control future runs.
+TOOLING_MOUNTS=()
+# Only in the launcher's own repo: elsewhere these are ordinary workspace
+# files the agent may legitimately edit.
+if [[ -f "$PROJECT_DIR/agent-sbx" ]]; then
+  for _p in "$PROJECT_DIR/agent-sbx" "$PROJECT_DIR/AGENTS.md" "$PROJECT_DIR/README.md" "$PROJECT_DIR/tests"; do
+    if [[ -e "$_p" ]]; then
+      TOOLING_MOUNTS+=(--ro-bind "$_p" "$_p")
+    fi
+  done
+fi
+
+# Quick win on /etc: the full host /etc stays ro-bound (passwd, CA certs,
+# ld.so.cache), but account hashes, sudoers, and SSH host private keys are
+# masked with empty read-only files / a private tmpfs.
+ETC_HIDE_FILE="$RUN_DIR/etc-empty"
+: >"$ETC_HIDE_FILE"
+# Gate every mask on host existence: bwrap fails to start when asked to mask
+# a path that is not there (absent files have nothing to hide).
+ETC_MOUNTS=()
+if [[ -d /etc/ssh ]]; then
+  ETC_MOUNTS+=("--tmpfs" /etc/ssh)
+fi
+for _f in /etc/shadow /etc/gshadow /etc/sudoers; do
+  if [[ -e "$_f" ]]; then
+    ETC_MOUNTS+=(--ro-bind "$ETC_HIDE_FILE" "$_f")
+  fi
+done
+
 SOCKET_MOUNTS=()
 if [[ "$AGENT_NET" == "1" ]]; then
   SOCKET_MOUNTS+=(--ro-bind "$SOCK_PATH" /run/agent-proxy.sock)
@@ -818,12 +863,20 @@ if [[ -n "${AGENT_EXTRA_ENV:-}" ]]; then
     fi
   done
 fi
+# Launch bwrap with only allowlisted host env vars so dropped secrets do not
+# linger in bwrap's own /proc/1/environ inside the sandbox (the child env is
+# further shaped by --setenv/--unsetenv below). Keep the explicit --unsetenv
+# list too (defense in depth; and dry-run/tests assert on it).
+KEPT_ENV=()
 ENV_UNSETS=()
 ENV_DROPPED=()
 for _v in $(compgen -e); do
-  env_keep "$_v" && continue
-  ENV_UNSETS+=(--unsetenv "$_v")
-  case "$_v" in PWD|OLDPWD|SHLVL|_) ;; *) ENV_DROPPED+=("$_v") ;; esac
+  if env_keep "$_v"; then
+    KEPT_ENV+=("$_v=${!_v}")
+  else
+    ENV_UNSETS+=(--unsetenv "$_v")
+    case "$_v" in PWD|OLDPWD|SHLVL|_) ;; *) ENV_DROPPED+=("$_v") ;; esac
+  fi
 done
 if [[ "${#ENV_DROPPED[@]}" -gt 0 ]]; then
   echo "agent-sbx: env dropped (${#ENV_DROPPED[@]} names): ${ENV_DROPPED[*]} (set AGENT_EXTRA_ENV=name1,name2 to pass through)" >&2
@@ -838,6 +891,7 @@ BWRAP_ARGS=(
   "${ENV_UNSETS[@]}" \
   --ro-bind /usr /usr \
   --ro-bind /etc /etc \
+  "${ETC_MOUNTS[@]}" \
   --symlink usr/bin /bin \
   --symlink usr/lib /lib \
   --symlink usr/lib64 /lib64 \
@@ -855,6 +909,7 @@ BWRAP_ARGS=(
   --bind "$PROJECT_DIR" "$PROJECT_DIR" \
   "${GIT_MOUNTS[@]}" \
   "${PROTECT_MOUNTS[@]}" \
+  "${TOOLING_MOUNTS[@]}" \
   "${SOCKET_MOUNTS[@]}" \
   --chdir "$PROJECT_DIR" \
   --setenv HOME "$HOME" \
@@ -998,8 +1053,10 @@ fi
 # the EXIT trap still cleans up afterwards. No INT trap: Ctrl-C reaches the
 # sandbox directly (same process group) for the agent to handle.
 [[ -z "$TERM_CAUGHT" ]] || exit 143
+command -v bwrap >/dev/null 2>&1 || { echo "agent-sbx: bwrap not found in PATH" >&2; exit 1; }
+BWRAP_BIN="$(command -v bwrap)"
 rc=0
-bwrap "${BWRAP_ARGS[@]}" || rc=$?
+env -i "${KEPT_ENV[@]}" "$BWRAP_BIN" "${BWRAP_ARGS[@]}" || rc=$?
 trap - TERM
 exit "$rc"
 
