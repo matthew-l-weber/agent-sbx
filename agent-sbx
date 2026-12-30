@@ -201,6 +201,8 @@ MAX_REQUEST_LINE = 8192
 MAX_HEADER_LINE = 8192
 MAX_HEADERS = 100
 MAX_HEADER_BYTES = 65536
+REQUEST_TIMEOUT = 30
+MAX_CONNECTIONS = 64
 
 def normalize_host(host: str) -> str:
     return host.strip().lower().rstrip(".")
@@ -251,6 +253,10 @@ def decide(host):
     # (no TOCTOU between check and use). Returns (kind, [ip, ...]) with the
     # dialable addresses already filtered for the kind. Raises RouteDenied
     # (policy) or OSError (DNS failure, handled as 502 like today).
+    # Reject control characters: NUL would suffix-match the allowlist while
+    # getaddrinfo() truncates at the NUL (red-team bypass).
+    if any(ord(c) < 32 or ord(c) == 127 for c in host):
+        raise RouteDenied("invalid host", "hostnames must not contain control characters")
     kind = match_kind(host)
     if kind is None:
         raise RouteDenied("host not allowlisted", "AGENT_ALLOW_HOSTS / AGENT_EXTRA_HOSTS")
@@ -308,14 +314,25 @@ def read_chunked(rfile, limit: int = MAX_BODY_SIZE) -> bytes:
             raise ValueError("truncated chunked request body")
         if len(line) > MAX_HEADER_LINE or not line.endswith(b"\n"):
             raise ValueError("chunk header line too large")
-        size = int(line.split(b";", 1)[0].strip(), 16)
+        raw_size = line.split(b";", 1)[0].strip()
+        if not raw_size or any(c not in b"0123456789abcdefABCDEF" for c in raw_size):
+            raise ValueError("invalid chunk size")
+        size = int(raw_size, 16)
         if size == 0:
+            trailer_bytes = 0
+            trailer_count = 0
             while True:
                 trailer = rfile.readline(MAX_HEADER_LINE + 2)
                 if not trailer or trailer in (b"\r\n", b"\n"):
                     break
+                trailer_bytes += len(trailer)
+                trailer_count += 1
                 if len(trailer) > MAX_HEADER_LINE or not trailer.endswith(b"\n"):
                     raise ValueError("chunk trailer line too large")
+                if trailer_count > MAX_HEADERS:
+                    raise ValueError("too many chunk trailers")
+                if trailer_bytes > MAX_HEADER_BYTES:
+                    raise ValueError("chunk trailers too large")
             return b"".join(chunks)
         if total + size > limit:
             raise ValueError("request body too large")
@@ -324,7 +341,8 @@ def read_chunked(rfile, limit: int = MAX_BODY_SIZE) -> bytes:
             raise ValueError("truncated chunk")
         chunks.append(data)
         total += size
-        rfile.read(2)  # trailing CRLF
+        if rfile.read(2) != b"\r\n":
+            raise ValueError("malformed chunk terminator")
 
 def log_event(decision: str, method: str, host: str, port: int, path: str = "", reason: str = "") -> None:
     if not LOG_FILE:
@@ -368,7 +386,8 @@ def _guarded_create_connection(address, *args, **kwargs):
 socket.create_connection = _guarded_create_connection
 
 _ERROR_PHRASES = {400: "400 Bad Request", 403: "403 Forbidden",
-                  413: "413 Payload Too Large", 502: "502 Bad Gateway"}
+                  408: "408 Request Timeout", 413: "413 Payload Too Large",
+                  502: "502 Bad Gateway", 503: "503 Service Unavailable"}
 
 
 def _error(wfile, code, detail):
@@ -379,7 +398,21 @@ def _error(wfile, code, detail):
 
 
 class Handler(socketserver.StreamRequestHandler):
+    timeout = REQUEST_TIMEOUT
+
     def handle(self):
+        try:
+            self._handle()
+        except (TimeoutError, socket.timeout):
+            log_event("DENY", "-", "", 0, reason="request timeout")
+            try:
+                _error(self.wfile, 408, "request timeout")
+            except OSError:
+                pass
+        except OSError:
+            return
+
+    def _handle(self):
         line = self.rfile.readline(MAX_REQUEST_LINE + 2)
         if not line:
             return
@@ -532,6 +565,8 @@ class Handler(socketserver.StreamRequestHandler):
                 body = read_chunked(self.rfile)
             else:
                 length = int(get_header(headers, "Content-Length", "0") or "0")
+                if length < 0:
+                    raise ValueError("negative Content-Length")
                 if length > MAX_BODY_SIZE:
                     raise ValueError("request body too large")
                 body = self.rfile.read(length) if length > 0 else None
@@ -595,6 +630,37 @@ class Handler(socketserver.StreamRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            log_event("DENY", "-", "", 0, reason="connection limit")
+            body = b"connection limit\n"
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: " +
+                    str(len(body)).encode("latin1") +
+                    b"\r\nConnection: close\r\n\r\n" + body)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 # Bind address is env-driven so this one file serves both launchers:
 #  - devcontainer egress-proxy sidecar: PROXY_HOST/PROXY_PORT unset -> 0.0.0.0:8888
@@ -718,6 +784,7 @@ repo_git() {
     -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
     -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS
     -u GIT_PROXY_COMMAND -u GIT_EXTERNAL_DIFF -u GIT_EDITOR -u GIT_PAGER
+    -u GIT_COMMON_DIR -u GIT_CEILING_DIRECTORIES
   )
   local k
   while IFS='=' read -r k _; do
@@ -821,9 +888,11 @@ fi
 
 # Quick win on /etc: the full host /etc stays ro-bound (passwd, CA certs,
 # ld.so.cache), but account hashes, sudoers, and SSH host private keys are
-# masked with empty read-only files / a private tmpfs.
-ETC_HIDE_FILE="$RUN_DIR/etc-empty"
-: >"$ETC_HIDE_FILE"
+# masked with empty read-only files / a private tmpfs. The same empty file
+# also masks /dev/console after --dev (which would otherwise expose the
+# host's version of it).
+MASK_FILE="$RUN_DIR/empty-mask"
+: >"$MASK_FILE"
 # Gate every mask on host existence: bwrap fails to start when asked to mask
 # a path that is not there (absent files have nothing to hide).
 ETC_MOUNTS=()
@@ -832,7 +901,7 @@ if [[ -d /etc/ssh ]]; then
 fi
 for _f in /etc/shadow /etc/gshadow /etc/sudoers; do
   if [[ -e "$_f" ]]; then
-    ETC_MOUNTS+=(--ro-bind "$ETC_HIDE_FILE" "$_f")
+    ETC_MOUNTS+=(--ro-bind "$MASK_FILE" "$_f")
   fi
 done
 
@@ -897,6 +966,7 @@ BWRAP_ARGS=(
   --symlink usr/lib64 /lib64 \
   --proc /proc \
   --dev /dev \
+  --ro-bind "$MASK_FILE" /dev/console \
   --tmpfs /tmp \
   --tmpfs /run \
   --tmpfs "$HOME" \
@@ -932,7 +1002,7 @@ fi
 # command is being run (a shell or wrapper could otherwise leak them).
 BWRAP_ARGS+=(--unsetenv OPENCODE_SERVER_PASSWORD --unsetenv OPENCODE_PASSWORD)
 # Scrub host-side execution/injection vectors that do not need to cross.
-for _v in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT BASH_ENV ENV PROMPT_COMMAND CDPATH SHELLOPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH IFS; do
+for _v in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT BASH_ENV ENV PROMPT_COMMAND CDPATH SHELLOPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH IFS; do
   BWRAP_ARGS+=(--unsetenv "$_v")
 done
 for _v in GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND GIT_EXTERNAL_DIFF GIT_EDITOR GIT_PAGER NODE_OPTIONS NODE_PATH PYTHONSTARTUP PYTHONPATH PYTHONHOME PERL5OPT RUBYOPT BROWSER; do
