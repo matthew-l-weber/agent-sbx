@@ -34,14 +34,16 @@ Run it from the project directory you want the agent to work in
   host-side Python proxy (allowlist + audit) is exposed inside at
   `127.0.0.1:8888` via a socket relay; `HTTP(S)_PROXY` point there.
 - **Files:** `/usr` and `/etc` read-only (`/etc/shadow`, `/etc/gshadow`,
-  `/etc/sudoers`, and `/etc/ssh` masked), fresh tmpfs `$HOME`/`/tmp`/`/run`,
-  the project dir read-write, agent state dirs bind-mounted so auth and
-  sessions persist. `.git` metadata is read-only by default (`--git-rw` allows
-  commits, including from subdirectories and linked worktrees); a worktree's
-  `.git` pointer file and existing `.git/hooks`, `opencode.json`, and
+  `/etc/sudoers`, and `/etc/ssh` masked when present), fresh tmpfs
+  `$HOME`/`/tmp`/`/run` with `/dev/console` masked, the project dir
+  read-write, agent state dirs bind-mounted so auth and sessions persist.
+  `.git` metadata is read-only by default (`--git-rw` allows commits,
+  including from subdirectories and linked worktrees); a worktree's `.git`
+  pointer file and existing `.git/hooks`, `opencode.json`, and
   `opencode.jsonc` files stay read-only even with `--git-rw`. User-authored
   `opencode.json[c]` inside state dirs and the launcher/docs/tests in the
-  project are pinned read-only too, and any bound-state change prints at exit.
+  project (when `agent-sbx` is a regular file at the project root) are pinned
+  read-only too, and any bound-state change prints at exit.
 - **Env:** only a curated allowlist crosses (locale, `SHELL`/`PAGER`,
   provider API keys, agent config) plus `AGENT_EXTRA_ENV` names; dropped
   names print with the fix. `bwrap` itself starts with that same curated env
@@ -61,7 +63,9 @@ Run it from the project directory you want the agent to work in
   `ALLOW` is logged only once the upstream connection (or response) succeeds.
 - **Proxy limits:** request line and header lines are capped (8 KiB each),
   total headers 64 KiB / 100 headers max, and request/response bodies 10 MiB;
-  oversize/malformed input is denied with a 4xx/5xx and an audit reason.
+  concurrent connections are capped at 64 and idle/slow handler sockets time
+  out after 30s; oversize/malformed input is denied with a 4xx/5xx and an
+  audit reason.
 
 ## Environment
 
@@ -69,7 +73,7 @@ Run it from the project directory you want the agent to work in
 |---|---|---|
 | `AGENT_NET` | `1` | `0` disables all egress (offline mode, preflight requires `000`) |
 | `AGENT_ALLOW_HOSTS` | built-in list | Replaces the allowlist entirely (empty keeps the default) |
-| `AGENT_EXTRA_HOSTS` | empty | Appended to the allowlist (LAN hosts, one-offs) |
+| `AGENT_EXTRA_HOSTS` | empty | Appended to the allowlist (one-offs; use an IP literal for LAN targets) |
 | `AGENT_ALLOW_PORTS` | `80,443` | CONNECT ports the proxy dials (`*` allows all) |
 | `AGENT_EXTRA_ENV` | empty | Extra host env names to pass into the sandbox |
 | `AGENT_SECRETS_FILE` | `~/.config/agent-sbx/secrets.env` | Override per-host secrets file |
@@ -96,8 +100,10 @@ ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888' host
 git -c core.sshCommand="ssh -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=8888'" fetch
 ```
 
-The target must be allowlisted (`AGENT_EXTRA_HOSTS="<your-lan-host>"`) and
-its port allowed (`AGENT_ALLOW_PORTS="22,80,443"` — the default is web-only).
+The target must be allowlisted and its port allowed (`AGENT_ALLOW_PORTS="22,80,443"`
+— the default is web-only). Allowlisted names resolve only to global
+addresses, so a LAN target must be listed by IP literal in
+`AGENT_EXTRA_HOSTS` and reached by that IP (for example via `HostName`).
 Authentication, preferred first:
 
 1. **Agent forwarding (recommended):** `eval "$(ssh-agent -s)"` +
@@ -148,21 +154,51 @@ Malformed request targets are denied with `400` and logged as `DENY`.
 
 Current boundaries and possible future refinements (not blockers):
 
-- **Agent state writes:** state dirs are mounted read-write so auth and
-  sessions persist. Only `opencode.json`/`opencode.jsonc` are pinned
-  read-only there; other files under those dirs (plugins, commands, MCP
-  config) are writable inside and can affect later host-side launches.
-  `--no-agent-state` avoids mounting them at all.
+- **Agent state writes and cross-agent exposure:** state dirs for every
+  agent are mounted read-write whenever they exist, regardless of which
+  command runs. Only `opencode.json`/`opencode.jsonc` are pinned read-only;
+  other files under those dirs (including other agents' auth tokens and
+  session histories, plus plugins, commands, MCP config, binaries, and
+  caches) are readable and writable inside and can affect later host-side
+  launches. `--no-agent-state` avoids mounting them at all. A symlink placed
+  at a pinned config path that resolves makes the next launch fail
+  (bwrap refuses symlink mount destinations) until removed; a dangling
+  symlink is skipped by the existence check.
+- **Git discovery fail-open:** a failed/missing `git` is treated as
+  "not a repository"; `.git` then remains writable inside the rw project bind
+  even without `--git-rw`. (The resolver scrubs all currently known
+  discovery-influencing variables.)
+- **Git metadata under `--git-rw`:** `.git` itself is not a mountpoint, so it
+  can be renamed and replaced with an attacker-controlled directory; missing
+  `.git/hooks` or `.git/config` paths are also not pinned. Creating `.git` in
+  a non-repository workspace (or with `--no-git`) can seed hooks/config for
+  later host-side git use.
 - **`--no-git`:** opting out skips git metadata mounts *and* the `.git/hooks`
   / `.git/config` pins. With that flag, `.git` files inside the project are
   writable like the rest of the workspace.
-- **`/etc` surface:** `/etc` is read-only with `shadow`, `gshadow`, `sudoers`,
-  and `ssh` masked; other host files such as `hosts`, `resolv.conf`, and
-  `machine-id` remain visible. A curated minimal `/etc` would narrow this
+- **Tooling pins:** the launcher/docs/tests pins trigger on any project that
+  contains a regular file (`-f`: a file or a symlink to one)
+  named `agent-sbx`; an
+  unrelated project with that filename gets those paths pinned, while the
+  launcher repo gets no pins if `agent-sbx` is absent at launch. Other
+  supply-chain files such as `.github/workflows` are not pinned.
+- **Terminal file descriptors:** `/dev/console` is masked, but when launched
+  interactively the agent's stdio remains a host pty; same-uid sandbox
+  processes can still reach it through `/proc/<pid>/fd` (for example PID 1's
+  stdio). Isolating this needs more than a device mask.
+- **`/etc` surface:** `/etc` is read-only with existing `shadow`, `gshadow`,
+  `sudoers`, and `ssh` paths masked (masks are omitted when absent); other
+  host files such as `hosts`, `resolv.conf`, `machine-id`, and any nonstandard
+  key locations remain visible. A curated minimal `/etc` would narrow this
   further at the cost of distro-specific file lists.
+- **Address classification:** `_is_public` uses Python `ipaddress.is_global`,
+  which treats some special ranges as global (for example NAT64
+  `64:ff9b::/96`, 6to4 relay `192.88.99.0/24`, and multicast) and varies by
+  Python version.
 - **Audit detail:** the JSONL trail records decisions (including malformed
-  requests and failed upstream connects) but has no per-session correlation
-  ID or tunnel byte counts, and is not rotated automatically.
+  requests and failed upstream connects) but records only the requested
+  host (not the resolved IP) and has no per-session correlation ID, tunnel
+  byte counts, or automatic rotation.
 
 ## License
 
