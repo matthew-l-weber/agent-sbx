@@ -2,8 +2,10 @@
 
 Single-file bash sandbox launcher (`agent-sbx`) + behavioral test suite.
 No build step; the script is the product. The repo is source of truth; the
-live copy at `~/.local/bin/agent-sbx` must match it (`cp` + `bash -n` +
-`diff -q` after every script change).
+live copy at `~/.local/bin/agent-sbx` must match it after every script
+change: `install -m 0755 agent-sbx ~/.local/bin/agent-sbx` (atomic
+rename, so running sessions keep the old inode) + `bash -n` + `diff -q`.
+Never `cp` over the live copy while sessions run.
 
 ## Test workflow
 
