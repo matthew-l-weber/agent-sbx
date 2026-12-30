@@ -174,13 +174,13 @@ test_tracked_files_stay_editable() {
 }
 
 test_tooling_files_are_read_only_inside_project() {
-    # [ours] The launcher/tests/docs are supply-chain surfaces; keep them
-    # read-only inside the sandbox even though the project bind is rw.
+    # [ours] The launcher/tests/docs are supply-chain surfaces; --pin-tooling
+    # keeps them read-only inside the sandbox even though the project bind is rw.
     printf '#!/bin/sh\n' > agent-sbx
     mkdir -p tests
     printf '# docs\n' > AGENTS.md
     printf '# readme\n' > README.md
-    in_sandbox 'for f in agent-sbx AGENTS.md README.md; do echo x >> "$f" 2>/dev/null && echo "WRITABLE:$f" || echo "readonly:$f"; done; touch tests/canary 2>/dev/null && echo "WRITABLE:tests" || echo "readonly:tests"'
+    run_ai --pin-tooling sh -c 'for f in agent-sbx AGENTS.md README.md; do echo x >> "$f" 2>/dev/null && echo "WRITABLE:$f" || echo "readonly:$f"; done; touch tests/canary 2>/dev/null && echo "WRITABLE:tests" || echo "readonly:tests"'
     assert_contains "$output" "readonly:agent-sbx"
     assert_contains "$output" "readonly:AGENTS.md"
     assert_contains "$output" "readonly:README.md"

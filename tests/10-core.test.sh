@@ -136,10 +136,21 @@ test_dry_run_does_not_execute_anything() {
 
 test_tooling_pins_apply_only_in_launcher_repo() {
     # [ours] The supply-chain pins must not make README/tests read-only in
-    # ordinary projects that merely share the filenames.
+    # ordinary projects that merely share the filenames, even with the flag.
+    mkdir -p tests
+    printf '# readme\n' > README.md
+    dry_run --pin-tooling bash
+    assert_not_contains "$output" "--ro-bind $PWD/README.md" "foreign README must stay writable"
+    assert_not_contains "$output" "--ro-bind $PWD/tests" "foreign tests dir must stay writable"
+}
+
+test_tooling_pins_default_off_in_launcher_repo() {
+    # [ours] Pinning is opt-in: the launcher repo stays writable without it.
+    touch agent-sbx
     mkdir -p tests
     printf '# readme\n' > README.md
     dry_run bash
-    assert_not_contains "$output" "--ro-bind $PWD/README.md" "foreign README must stay writable"
-    assert_not_contains "$output" "--ro-bind $PWD/tests" "foreign tests dir must stay writable"
+    assert_not_contains "$output" "--ro-bind $PWD/agent-sbx" "launcher must stay writable by default"
+    assert_not_contains "$output" "--ro-bind $PWD/README.md" "README must stay writable by default"
+    assert_not_contains "$output" "--ro-bind $PWD/tests" "tests must stay writable by default"
 }

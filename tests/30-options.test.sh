@@ -55,6 +55,8 @@ test_documented_flags_are_accepted() {
     assert_status 0 "$status" "--git-rw is documented but not accepted"
     run_ai --dry-run --no-git bash
     assert_status 0 "$status" "--no-git is documented but not accepted"
+    run_ai --dry-run --pin-tooling bash
+    assert_status 0 "$status" "--pin-tooling is documented but not accepted"
 }
 
 test_unrecognised_flags_are_passed_to_the_agent() {
