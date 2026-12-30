@@ -10,7 +10,8 @@ Never `cp` over the live copy while sessions run.
 ## Test workflow
 
 - Harness: `tests/run.sh` (tiers `none`/`bwrap`/`net`; missing tiers skip,
-  never fail). Run one file with `./tests/run.sh <pattern>`, `VERBOSE=1`
+  never fail). Run one file with `./tests/run.sh <pattern>` (a match
+  pattern like `55-proxy`, not a path — a path matches nothing), `VERBOSE=1`
   to watch progress.
 - Keep suite runs out of the shared audit log:
   `AGENT_LOG_FILE=$(mktemp) ./tests/run.sh`. `TEST_LAN_SSH_HOST` enables
@@ -47,14 +48,17 @@ Never `cp` over the live copy while sessions run.
 - Never kill by broad pattern (`pkill -f` matches your own shell). Match
   exact cmdlines, list before killing, verify after — and keep hands off
   user sessions (agent TUIs), the devcontainer sidecar, and tail monitors
-  unless explicitly told otherwise.
+  unless explicitly told otherwise. `pgrep -f` also matches literals
+  elsewhere in your own cmdline (e.g. an `rm` path): filter out `$$`
+  in every check, including the final still-running test.
 - Guard anything that can hang with `timeout`; capture agent output to
   files, not pipes (`opencode --version` holds pipes open).
 - TUI behavior needs a pty (`script -qec`) to test, and the user's own
   terminal is ground truth — report what you could and couldn't observe.
 - Clean up only strays you created (time-gated to your run window); leave
   pre-existing orphans for the user unless asked. Never `rm` paths you
-  can't attribute.
+  can't attribute — list contents before removing, and treat a familiar
+  naming pattern alone as weak attribution.
 
 ## Upstream relationship
 

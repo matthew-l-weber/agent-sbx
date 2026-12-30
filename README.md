@@ -8,12 +8,11 @@ proxy whose decisions land in a shared JSONL audit log.
 ## Install
 
 Requires `bwrap`, `socat`, `python3`, `curl`, and `git` (for repository
-protection) on the host, plus at least one agent: `muse`/`agy` in
-`~/.local/bin`, or `opencode` in `~/.opencode/bin`.
+protection) on the host, plus at least one agent in `~/.local/bin`
+(`muse`/`agy`/`opencode`), or `opencode` in `~/.opencode/bin`.
 
 ```bash
-cp agent-sbx ~/.local/bin/agent-sbx
-chmod +x ~/.local/bin/agent-sbx
+install -m 0755 agent-sbx ~/.local/bin/agent-sbx
 agent-sbx opencode   # or: agent-sbx muse | agent-sbx agy
 ```
 
@@ -26,7 +25,7 @@ read-only by default; `--pin-tooling` pins the launcher/docs/tests read-only (of
 server.
 
 Run it from the project directory you want the agent to work in
-(`agent-sbx` refuses `$HOME` and `/`).
+(`agent-sbx` refuses `/`, `$HOME`, and directories above `$HOME`).
 
 ## How it works
 
@@ -245,6 +244,9 @@ Current boundaries and possible future refinements (not blockers):
   bwrap's own environment (only the child gets `--unsetenv`). Delivering
   kept vars via bwrap `--setenv`/`--args` would close the class, at the
   cost of printing secret values in `--dry-run` output.
+- **Cleanup can leak on some exit paths:** one observed run wrote its
+  after-state snapshot but left its proxy and run directory behind;
+  mechanism unknown (seen once, not reproduced).
 
 ## License
 
