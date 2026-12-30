@@ -616,6 +616,10 @@ class Handler(socketserver.StreamRequestHandler):
             log_event("DENY", method, host, port, clean_path, reason=f"upstream protocol error: {exc}")
             _error(self.wfile, 502, f"upstream protocol error: {exc}")
             return
+        except ValueError as exc:
+            log_event("DENY", method, host, port, clean_path, reason=f"invalid request header: {exc}")
+            _error(self.wfile, 400, f"invalid request header: {exc}")
+            return
         except OSError:
             log_event("DENY", method, host, port, clean_path, reason="upstream connection failed")
             _error(self.wfile, 502, "upstream connection failed")
@@ -1085,7 +1089,14 @@ BWRAP_ARGS+=(-- /bin/bash -euo pipefail -c '
     # --standalone the client would use a shared host server and every tool
     # would run outside this sandbox, so v2 gets the flag automatically.
     if [[ "$(basename -- "${1:-}")" == "opencode" ]]; then
-      if ! command -v opencode >/dev/null 2>&1; then
+      OPENCODE_BIN="opencode"
+      if [[ "${1:-}" == */* ]]; then
+        OPENCODE_BIN="$1"
+        if [[ ! -x "$OPENCODE_BIN" ]]; then
+          echo "opencode requested but not found ($OPENCODE_BIN is not executable)" >&2
+          exit 1
+        fi
+      elif ! command -v opencode >/dev/null 2>&1; then
         echo "opencode requested but not found (install to ~/.opencode/bin or ~/.local/bin)" >&2
         exit 1
       fi
@@ -1097,7 +1108,7 @@ BWRAP_ARGS+=(-- /bin/bash -euo pipefail -c '
         --version|-V|--help|-h) OPENCODE_NEED=skip ;;
       esac; done
       if [[ "$OPENCODE_NEED" == "detect" ]]; then
-        OPENCODE_MAJOR="$(opencode --version 2>/dev/null | grep -oE "[0-9]+" | head -1)" || OPENCODE_MAJOR=""
+        OPENCODE_MAJOR="$("$OPENCODE_BIN" --version 2>/dev/null | grep -oE "[0-9]+" | head -1)" || OPENCODE_MAJOR=""
         case "$OPENCODE_MAJOR" in
           1) OPENCODE_NEED=skip ;;
           2) ;;
