@@ -51,7 +51,7 @@ fi
 
 PROJECT_DIR="$(pwd -P)"
 if [[ "$PROJECT_DIR" == "$HOME" || "$HOME" == "$PROJECT_DIR"/* || "$PROJECT_DIR" == "/" ]]; then
-  echo "Refusing to mount \$HOME, a path inside it, or / read-write." >&2
+  echo "Refusing to launch from \$HOME, /, or a directory above \$HOME." >&2
   exit 1
 fi
 
