@@ -59,10 +59,13 @@ test_password_vars_never_pass_even_via_extra() {
 }
 
 test_dangerous_extra_env_names_are_refused() {
-    AGENT_EXTRA_ENV="LD_PRELOAD,HOSTALIASES,GLIBC_TUNABLES" LD_PRELOAD=/tmp/evil.so HOSTALIASES=/tmp/evil GLIBC_TUNABLES=glibc.malloc.check=3 dry_run bash
-    assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: LD_PRELOAD"
-    assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: GLIBC_TUNABLES"
-    assert_contains "$output" "--unsetenv LD_PRELOAD" "refused names must not cross"
-    assert_contains "$output" "--unsetenv HOSTALIASES" "refused names must not cross"
-    assert_contains "$output" "--unsetenv GLIBC_TUNABLES" "refused names must not cross"
+    local _n
+    AGENT_EXTRA_ENV="LD_PRELOAD,HOSTALIASES,GLIBC_TUNABLES,MALLOC_CHECK_,MALLOC_TRACE,NLSPATH,TZDIR,RES_OPTIONS" \
+        LD_PRELOAD=/tmp/evil.so HOSTALIASES=/tmp/evil GLIBC_TUNABLES=x MALLOC_CHECK_=3 \
+        MALLOC_TRACE=/tmp/trace NLSPATH=/tmp/nls TZDIR=/tmp/tz RES_OPTIONS=debug \
+        dry_run bash
+    for _n in LD_PRELOAD HOSTALIASES GLIBC_TUNABLES MALLOC_CHECK_ MALLOC_TRACE NLSPATH TZDIR RES_OPTIONS; do
+        assert_contains "$output" "ignoring dangerous AGENT_EXTRA_ENV name: $_n"
+        assert_contains "$output" "--unsetenv $_n" "refused names must not cross"
+    done
 }

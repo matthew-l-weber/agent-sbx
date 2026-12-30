@@ -169,6 +169,22 @@ test_symlinked_working_directory_binds_git_canonically() {
         "the read-only bind must land where the agent works"
 }
 
+test_git_path_abs_canonicalizes_absolute_symlinks() {
+    # [ours] Unit-pins git_path_abs via extraction (like the opencode
+    # gate): absolute inputs must resolve symlinks. All current callers
+    # pass git's already-canonical output, so this is unreachable
+    # black-box today; it guards the function contract for callers that
+    # may one day pass raw pointer text.
+    mkdir real
+    ln -s "$PWD/real" rt
+    local fn out
+    fn="$(awk "/GITPATH-BEGIN/{flag=1;next}/GITPATH-END/{flag=0}flag" "$AGENT_SBX")"
+    [[ -n "$fn" ]] || { fail "git_path_abs markers not found"; return 1; }
+    eval "$fn"
+    out="$(git_path_abs "$PWD/rt")"
+    assert_contains "$out" "$PWD/real" "absolute symlinked path must canonicalize"
+}
+
 test_forged_worktree_pointer_is_refused() {
     # [ours] A .git file pointing at a git dir that never registered this
     # worktree could otherwise mount (and rewrite) arbitrary metadata.

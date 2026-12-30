@@ -763,3 +763,52 @@ test_forward_rejects_illegal_client_header() {
     assert_contains "$(cat audit.log)" '"decision": "DENY"'
     assert_not_contains "$(cat audit.log)" '"decision": "ALLOW"' "rejected request must never allow"
 }
+
+test_invalid_ports_fail_cleanly() {
+    # [ours] Non-numeric ports must be a clean refusal, not a traceback.
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    extract_proxy >proxy.py
+    local out st=0
+    out="$(ALLOW_PORTS="²" ALLOW_HOSTS="example.com" LOG_FILE="$PWD/audit.log" timeout 20 python3 proxy.py 2>&1)" || st=$?
+    assert_status 1 "$st" "bad ports must refuse to start"
+    assert_contains "$out" "invalid port" "refusal must name the problem"
+    assert_not_contains "$out" "Traceback" "refusal must not traceback"
+}
+
+test_bad_secrets_header_name_refuses_startup() {
+    # [ours] An illegal injection header name must fail fast at load.
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    extract_proxy >proxy.py
+    printf 'example.com|Bad Header|x\n' >secrets.env
+    local out st=0
+    out="$(SECRETS_FILE="$PWD/secrets.env" ALLOW_HOSTS="example.com" LOG_FILE="$PWD/audit.log" timeout 20 python3 proxy.py 2>&1)" || st=$?
+    assert_status 1 "$st" "bad header name must refuse to start"
+    assert_contains "$out" "invalid header name" "refusal must name the problem"
+    assert_not_contains "$out" "Traceback" "refusal must not traceback"
+}
+
+test_bad_secrets_header_value_refuses_startup() {
+    # [ours] An illegal injection header value must fail fast at load.
+    command -v python3 >/dev/null 2>&1 || skip_test "python3 is not installed"
+    extract_proxy >proxy.py
+    # \x01, not \r: universal newlines would split a CR into two lines.
+    printf 'example.com|X-Key|a\x01b\n' >secrets.env
+    local out st=0
+    out="$(SECRETS_FILE="$PWD/secrets.env" ALLOW_HOSTS="example.com" LOG_FILE="$PWD/audit.log" timeout 20 python3 proxy.py 2>&1)" || st=$?
+    assert_status 1 "$st" "bad header value must refuse to start"
+    assert_contains "$out" "invalid header value" "refusal must name the problem"
+    assert_not_contains "$out" "Traceback" "refusal must not traceback"
+}
+
+test_audit_log_mode_is_tightened() {
+    # [ours] A pre-existing loose audit log must be tightened to 0600.
+    : >audit.log
+    chmod 644 audit.log
+    start_proxy "example.com" "" "$PWD/audit.log"
+    local req out mode
+    printf -v req 'GET http://denied.invalid/ HTTP/1.1\r\nHost: denied.invalid\r\nConnection: close\r\n\r\n'
+    out="$(proxy_request "$req")"
+    assert_contains "$out" "403" "request must be denied and logged"
+    mode="$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' audit.log)"
+    assert_contains "$mode" "0o600" "audit log must be owner-only"
+}
