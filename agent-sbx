@@ -158,6 +158,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import select
 import socket
 import socketserver
@@ -166,11 +167,11 @@ import sys
 import threading
 import urllib.parse
 
-ALLOW = {
-    h.strip().lower().rstrip(".")
-    for h in os.environ.get("ALLOW_HOSTS", "").split(",")
-    if h.strip()
-}
+ALLOW = set()
+for _h in os.environ.get("ALLOW_HOSTS", "").split(","):
+    _h = _h.strip().lower().rstrip(".")
+    if _h:
+        ALLOW.add(_h)
 ALLOW_ALL = "*" in ALLOW
 PORTS_RAW = os.environ.get("ALLOW_PORTS", "80,443")
 if PORTS_RAW.strip() == "*":
@@ -179,11 +180,15 @@ else:
     PORTS = set()
     for _p in PORTS_RAW.split(","):
         _p = _p.strip()
-        if not _p.isdigit() or not 1 <= int(_p) <= 65535:
+        try:
+            _port = int(_p)
+        except ValueError:
+            _port = -1
+        if not _p.isdigit() or not 1 <= _port <= 65535:
             sys.stderr.write(
                 f"agent-sbx proxy: invalid port in ALLOW_PORTS: {_p!r} (want 1-65535, comma-separated, or *)\n")
             sys.exit(1)
-        PORTS.add(int(_p))
+        PORTS.add(_port)
 INJECT = {}
 secrets_path = os.environ.get("SECRETS_FILE", "")
 if secrets_path and os.path.isfile(secrets_path):
@@ -195,7 +200,14 @@ if secrets_path and os.path.isfile(secrets_path):
             parts = line.split("|", 2)
             if len(parts) == 3:
                 host = parts[0].strip().lower().rstrip(".")
-                INJECT[host] = (parts[1].strip(), parts[2].strip())
+                _hk, _hv = parts[1].strip(), parts[2].strip()
+                if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", _hk):
+                    sys.stderr.write(f"agent-sbx proxy: invalid header name in secrets file: {_hk!r}\n")
+                    sys.exit(1)
+                if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", _hv) or any(ord(c) > 255 for c in _hv):
+                    sys.stderr.write("agent-sbx proxy: invalid header value in secrets file\n")
+                    sys.exit(1)
+                INJECT[host] = (_hk, _hv)
 
 LOG_FILE = os.environ.get("LOG_FILE", "")
 LOG_LOCK = threading.Lock()
@@ -362,6 +374,7 @@ def log_event(decision: str, method: str, host: str, port: int, path: str = "", 
         entry["reason"] = reason
     with LOG_LOCK:
         fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry) + "\n")
 
@@ -780,10 +793,11 @@ fi
 # A path printed by `git -C "$PROJECT_DIR" rev-parse`, made absolute
 # (adapted from ai-bwrap, MIT). Plain --git-common-dir, never
 # --path-format=absolute: old git echoes unknown flags instead of failing.
+# GITPATH-BEGIN (extracted by tests/40-git.test.sh; keep the closing brace at column 0)
 git_path_abs() {
   local p="$1"
   if [[ "$p" == /* ]]; then
-    [[ -e "$p" ]] && printf '%s\n' "$p"
+    [[ -e "$p" ]] && readlink -f -- "$p"
   elif [[ -d "$PROJECT_DIR/$p" ]]; then
     (cd -- "$PROJECT_DIR" && cd -- "$p" && pwd -P)
   elif [[ -e "$PROJECT_DIR/$p" ]]; then
@@ -793,6 +807,7 @@ git_path_abs() {
     return 1
   fi
 }
+# GITPATH-END
 
 repo_git() {
   local -a scrub=(
@@ -948,8 +963,10 @@ if [[ -n "${AGENT_EXTRA_ENV:-}" ]]; then
     if [[ ! "$_e" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       echo "agent-sbx: warning: ignoring invalid AGENT_EXTRA_ENV name: ${_e}" >&2
     elif [[ "$_e" == LD_* || "$_e" == HOSTALIASES || "$_e" == LOCPATH || \
-        "$_e" == GCONV_PATH || "$_e" == GLIBC_TUNABLES ]]; then
-      echo "agent-sbx: warning: ignoring dangerous AGENT_EXTRA_ENV name: ${_e} (dynamic-loader control)" >&2
+        "$_e" == GCONV_PATH || "$_e" == GLIBC_TUNABLES || \
+        "$_e" == MALLOC_CHECK_ || "$_e" == MALLOC_TRACE || \
+        "$_e" == NLSPATH || "$_e" == TZDIR || "$_e" == RES_OPTIONS ]]; then
+      echo "agent-sbx: warning: ignoring dangerous AGENT_EXTRA_ENV name: ${_e} (libc/loader control)" >&2
     else
       AGENT_EXTRA_ENV_NORM+=",${_e}"
     fi
