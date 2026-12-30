@@ -29,6 +29,7 @@ test_refuses_home_and_root_as_workspace() {
     HOME="$PWD" dry_run bash
     assert_status 1 "$status" "cwd == HOME must be refused"
     assert_contains "$output" "Refusing"
+    assert_contains "$output" 'above $HOME' "refusal must name the real rule"
     cd /
     dry_run bash
     assert_status 1 "$status" "workspace / must be refused"
